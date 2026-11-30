@@ -277,6 +277,7 @@ _UPLOADED_FILES = (
     "utils/__init__.py",
     "utils/init_opentelemetry.py",
     "utils/logging.py",
+    "utils/probes.py",
     "utils/settings.py",
 )
 
