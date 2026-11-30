@@ -17,12 +17,17 @@
 import asyncio
 import logging
 import re
+import sys
 import threading
 from unittest.mock import Mock, patch
 
 import pytest
 
-from rs_dpr_service.utils.logging import EOPF_OUTPUT_LOG_ATTR, JobLogHandler
+from rs_dpr_service.utils.logging import (
+    EOPF_OUTPUT_LOG_ATTR,
+    CustomFormatter,
+    JobLogHandler,
+)
 
 
 def make_record(message: str, level: int = logging.INFO, eopf_output: bool = True) -> logging.LogRecord:
@@ -164,3 +169,29 @@ def test_job_log_handler_delegates_unexpected_errors_to_handle_error():
         handler.emit(record)
 
     handle_error.assert_called_once_with(record)
+
+
+def _raise_error():
+    """Raise an error and return its information."""
+    try:
+        raise ValueError("my error")
+    except ValueError:
+        return sys.exc_info()
+
+
+def test_custom_formatter_indents_multi_line_logs():
+    """
+    The next lines of a multi-line log (message and stack trace) are indented, so the log collector (Alloy)
+    groups them with the first line into a single log entry: only the first line starts with a non-whitespace.
+    """
+    record = logging.LogRecord("my.logger", logging.ERROR, __file__, 1, 'my json: {\n  "key": "value"\n}', None, None)
+    record.exc_info = _raise_error()
+    lines = re.sub(r"\x1b\[[0-9;]*m", "", CustomFormatter().format(record)).split("\n")
+
+    assert lines[0].endswith(
+        " ERROR [trace_id=None span_id=None resource.service.name=None trace_sampled=None] (my.logger) my json: {",
+    )
+    assert lines[1:3] == ['    "key": "value"', "  }"]
+    assert lines[3] == "  Traceback (most recent call last):"
+    assert lines[-1] == "  ValueError: my error"
+    assert all(re.match(r"^\s", line) for line in lines[1:])
