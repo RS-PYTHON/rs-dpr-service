@@ -275,18 +275,12 @@
       {
         "name": "cslcs",
         "type": "file",
-        "engine": "cpm_zarr",
-        "reader_params": {
-          "consolidate": true
-        }
+        "engine": "cpm_zarr"
       },
       {
         "name": "gslcs",
         "type": "file",
-        "engine": "cpm_zarr",
-        "reader_params": {
-          "consolidate": true
-        }
+        "engine": "cpm_zarr"
       }
     ],
     "adfs": [
@@ -442,26 +436,17 @@
       {
         "name": "nrb",
         "type": "file",
-        "engine": "cpm_zarr",
-        "writer_params": {
-          "consolidate": true
-        }
+        "engine": "cpm_zarr"
       },
       {
         "name": "cslcs",
         "type": "file",
-        "engine": "cpm_zarr",
-        "writer_params": {
-          "consolidate": true
-        }
+        "engine": "cpm_zarr"
       },
       {
         "name": "gslcs",
         "type": "file",
-        "engine": "cpm_zarr",
-        "writer_params": {
-          "consolidate": true
-        }
+        "engine": "cpm_zarr"
       }
     ]
   },
