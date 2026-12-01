@@ -981,6 +981,7 @@ def main():
             "s3_config_dir": env["S3_CONFIG_DIR"],
             "payload_subpath": env["PAYLOAD_SUBPATH"],
             "s3_report_dir": env["S3_REPORT_DIR"],
+            "experimental_config": json.loads(env.get("EXPERIMENTAL_CONFIG") or "{}"),
         },
     )
     caller.run_processor()

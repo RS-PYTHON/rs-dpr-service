@@ -24,6 +24,7 @@ from dask.distributed import (  # LocalCluster,
 )
 from dask_gateway.client import GatewayServerError
 from opentelemetry import trace
+from opentelemetry.propagate import inject
 from opentelemetry.trace.span import Span
 from pygeoapi.process.base import BaseProcessor
 from pygeoapi.process.manager.postgresql import (
@@ -35,6 +36,11 @@ from rs_dpr_service.dask import call_dask
 from rs_dpr_service.dask.call_dask import ClusterInfo
 from rs_dpr_service.dask.dask_cluster_handler import DaskClusterHandler
 from rs_dpr_service.dask.worker_diagnostics import explain_task_failure
+from rs_dpr_service.processing_job import (
+    ProcessingJobError,
+    ProcessingJobLauncher,
+    build_runner_env,
+)
 from rs_dpr_service.utils.init_opentelemetry import record_error, start_span
 from rs_dpr_service.utils.job_logger import JobLogger
 from rs_dpr_service.utils.logging import Logging
@@ -49,6 +55,9 @@ class GenericProcessor(BaseProcessor):
 
     NOTE: a new instance of this class is called for every endpoint call.
     """
+
+    # False for the processors that do not run the EOPF runner (they override manage_dask_tasks)
+    supports_kubernetes_job: bool = True
 
     def __init__(
         self,
@@ -161,6 +170,20 @@ class GenericProcessor(BaseProcessor):
         try:
             experimental_config = ExperimentalConfig(**data.get("experimental_config", {}))
 
+            # Nominal cluster case: run the EOPF driver in a dedicated Kubernetes Job
+            if self.runs_in_kubernetes_job(experimental_config):
+                self.job_logger.log_job_execution(JobStatus.running, 0, "Submitting the processing Kubernetes Job")
+                try:
+                    await asyncio.to_thread(self.manage_processing_job, data)
+                except Exception:  # pylint: disable=broad-exception-caught
+                    self.job_logger.log_job_execution(
+                        JobStatus.failed,
+                        0,
+                        f"Error from the processing Job monitoring thread: {traceback.format_exc()}",
+                        log_exception=True,
+                    )
+                return self.job_logger.get_execute_result()
+
             # For testing: run the eopf-cpm scheduler on local.
             # It will then init a dask LocalCluster instance itself.
             if LOCAL_MODE and experimental_config.local_cluster.enabled:
@@ -213,6 +236,65 @@ class GenericProcessor(BaseProcessor):
             await asyncio.to_thread(dask_client.close)
 
         return self.job_logger.get_execute_result()
+
+    @classmethod
+    def runs_in_kubernetes_job(cls, experimental_config: ExperimentalConfig) -> bool:
+        """
+        Return True to run the EOPF driver in a Kubernetes Job, False to submit it as a Dask task.
+
+        The Job is the default in cluster mode. The Dask task is kept for the local mode, which has
+        no Kubernetes, and can be restored on cluster with DPR_PROCESSING_IN_KUBERNETES_JOB=false.
+        """
+        if not cls.supports_kubernetes_job or experimental_config.local_cluster.enabled:
+            return False
+        return env_bool("DPR_PROCESSING_IN_KUBERNETES_JOB", default=not LOCAL_MODE)
+
+    def manage_processing_job(self, data: dict):
+        """Run the processing in a Kubernetes Job and wait for its end."""
+        job_id = self.job_logger.job_id
+        processor_name = self.get_processor_name()
+        with start_span(__name__, f"dpr_processing_job_{processor_name}") as span:
+            try:
+                # Fills cluster_info.cluster_instance if only the label is given
+                report = self.cluster_handler.resolve_cluster()
+
+                # Run the driver with the image of the Dask workers, so they have the same package versions
+                image = (report.options or {}).get("image")
+                if not image:
+                    raise ProcessingJobError(
+                        f"No image found in the options of Dask cluster {report.name!r}",
+                    )
+
+                carrier: dict[str, str] = {}
+                inject(carrier)
+                env = build_runner_env(
+                    job_id=job_id,
+                    processor_name=processor_name,
+                    data=data,
+                    cluster_info=self.cluster_handler.cluster_info,
+                    dask_gateway_address=self.cluster_handler.dask_gateway_address,
+                    trace_carrier=carrier,
+                )
+                launcher = ProcessingJobLauncher()
+                name = launcher.submit(
+                    job_id,
+                    processor_name,
+                    image,
+                    env,
+                    self.cluster_handler.cluster_info.jupyter_token,
+                )
+                self.job_logger.log_job_execution(JobStatus.running, 50, f"Kubernetes Job {name!r} running")
+                launcher.wait(name, job_id)
+
+            except ProcessingJobError as e:
+                self._handle_error(span, e, str(e))
+                return
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                self._handle_error(span, e, f"Processing Job failed: {traceback.format_exc()}")
+                return
+
+        # The runner returns no result for now, as the Dask task did
+        self.job_logger.log_job_execution(JobStatus.successful, 100, str({}))
 
     def manage_dask_tasks(self, dask_client: Client | None, data: dict):
         """
