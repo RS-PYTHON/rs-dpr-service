@@ -37,8 +37,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
-from starlette.status import (  # pylint: disable=C0411
-    HTTP_200_OK,
+from starlette.status import HTTP_200_OK  # pylint: disable=C0411
+from starlette.status import (
     HTTP_201_CREATED,
     HTTP_404_NOT_FOUND,
     HTTP_500_INTERNAL_SERVER_ERROR,
@@ -53,6 +53,7 @@ from rs_dpr_service.openapi_validation import (
 from rs_dpr_service.processing_job import POD_LOGS_LOGGER, ProcessingJobLauncher
 from rs_dpr_service.processors.conversion_processor import ConversionProcessor
 from rs_dpr_service.processors.eopf_processors import (
+    CRIL0Processor,
     MockupProcessor,
     S1ARDProcessor,
     S1L0Processor,
@@ -88,6 +89,7 @@ processor_types: dict[str, type[GenericProcessor]] = {
     "s1_ard": S1ARDProcessor,
     "s3_l1olci": S3L1OLCIProcessor,
     "s3_l2olci": S3L2OLCIProcessor,
+    "cri_l0": CRIL0Processor,
 }
 
 # Initialize a FastAPI application

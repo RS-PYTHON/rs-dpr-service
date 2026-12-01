@@ -29,11 +29,13 @@ from opentelemetry.instrumentation.botocore import (
     BotocoreInstrumentor,
 )
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.instrumentation.logging import LoggingInstrumentor
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
 from opentelemetry.trace import Status, StatusCode
 from opentelemetry.trace.span import NonRecordingSpan, Span, SpanContext, TraceFlags
 from opentelemetry.util._decorator import _agnosticcontextmanager
 
+from rs_dpr_service.utils.probes import PROBE_URLS_REGEX
 from rs_dpr_service.utils.settings import env_bool
 
 lock = Lock()
@@ -189,7 +191,9 @@ def init_traces(app: fastapi.FastAPI | None = None, service_name: str = ""):
 
     # We'll use custom instrumentation for these packages (separated by ,)
     org_disabled = os.getenv("OTEL_PYTHON_DISABLED_INSTRUMENTATIONS", "")
-    os.environ["OTEL_PYTHON_DISABLED_INSTRUMENTATIONS"] = f"{org_disabled},aiobotocore,botocore,fastapi,requests"
+    os.environ["OTEL_PYTHON_DISABLED_INSTRUMENTATIONS"] = (
+        f"{org_disabled},aiobotocore,botocore,fastapi,logging,requests"
+    )
 
     # Run the opentelemetry auto instrumentation on all packages under opentelemetry.instrumentation.*
     # This is what the command line "opentelemetry-instrumentation" would do.
@@ -204,13 +208,20 @@ def init_traces(app: fastapi.FastAPI | None = None, service_name: str = ""):
     #
 
     if app:
+        # Don't trace the Kubernetes probes, plus the URLs excluded by the environment variable, if any
+        excluded_urls = ",".join(filter(None, [os.getenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS"), PROBE_URLS_REGEX]))
         FastAPIInstrumentor.instrument_app(
             app,
+            excluded_urls=excluded_urls,
             server_request_hook=fastapi_hook,
             client_request_hook=fastapi_hook,
             client_response_hook=fastapi_hook,
         )
 
+    # Inject the trace context (otelTraceID, otelSpanID, otelServiceName, otelTraceSampled) into the log records,
+    # it is used by our log format, see rs_dpr_service.utils.logging. This is opt-in since
+    # opentelemetry-instrumentation-logging 0.64b0, else these fields are missing and logged as None.
+    LoggingInstrumentor().instrument(inject_trace_context=True)
     AiobotocoreInstrumentor().instrument(request_hook=botocore_hook)
     BotocoreInstrumentor().instrument(request_hook=botocore_hook)
     RequestsInstrumentor().instrument(request_hook=requests_hook, response_hook=requests_hook)

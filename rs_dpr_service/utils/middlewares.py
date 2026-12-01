@@ -31,6 +31,11 @@ from starlette.middleware import Middleware, _MiddlewareFactory
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from rs_dpr_service.utils.logging import Logging
+from rs_dpr_service.utils.probes import (
+    HEALTH_PATHS,
+    PING_PATHS,
+    lower_probe_access_logs,
+)
 
 # pylint: disable = too-few-public-methods
 # mypy: disable-error-code="index"
@@ -229,14 +234,19 @@ class HealthMiddleware(BaseHTTPMiddleware):
     because if the latency is too high (>2s) Kubernetes will kill and restart the pod.
     """
 
+    def __init__(self, app, *args, **kwargs):
+        super().__init__(app, *args, **kwargs)
+        # Don't flood the logs with the probe calls
+        lower_probe_access_logs()
+
     async def dispatch(self, request: Request, call_next: Callable):
         """Middleware implementation"""
 
-        if request.url.path in ["/health", "/_mgmt/health", "/catalog/_mgmt/health"]:
+        if request.url.path in HEALTH_PATHS:
             # NOTE: for the catalog we could call "await self.api.health_check(request)" like in stac_fastapi.api.app
             # but this async call may be slow and so may kill the pod. So we hardcode the response instead.
             return JSONResponse({"healthy": True}, status.HTTP_200_OK)
-        if request.url.path in ["/ping", "/_mgmt/ping", "/catalog/_mgmt/ping"]:
+        if request.url.path in PING_PATHS:
             return JSONResponse({"message": "PONG"}, status.HTTP_200_OK)
 
         # All other endpoints
