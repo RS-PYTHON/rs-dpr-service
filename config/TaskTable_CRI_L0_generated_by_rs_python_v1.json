@@ -36,12 +36,12 @@
             "input_products": [],
             "input_adfs": [
                 {
-                    "name": "CRIA_ADF_PREO_",
+                    "name": "ORB",
                     "mode": "always",
                     "mandatory": false
                 },
                 {
-                    "name": "CRIA_ADF_L0CFG",
+                    "name": "CNF",
                     "mode": "always",
                     "mandatory": false
                 },
@@ -190,7 +190,7 @@
         "input": [],
         "adfs": [
             {
-                "name": "CRIA_ADF_PREO_",
+                "name": "ORB",
                 "type": "file",
                 "engine": "cpm_safe",
                 "alternatives": [
@@ -212,7 +212,7 @@
                 ]
             },
             {
-                "name": "CRIA_ADF_L0CFG",
+                "name": "CNF",
                 "type": "file",
                 "engine": "cpm_safe",
                 "alternatives": [
