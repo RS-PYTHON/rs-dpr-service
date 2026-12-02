@@ -83,6 +83,7 @@ dev = [
     "eopf-safe==1.0.0rc1",
     "scipy>=1.18.1,<2",
     "defusedxml>=0.7.1,<0.8",
+    "blockbuster>=1.5.29,<1.6",
 ]
 
 [tool.uv]

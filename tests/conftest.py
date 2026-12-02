@@ -20,8 +20,10 @@
 # flake8: noqa: F402
 
 import os
+from collections.abc import Iterator
 
 import pytest
+from blockbuster import BlockBuster, blockbuster_ctx
 from fastapi.testclient import TestClient
 
 from rs_dpr_service.dask.call_dask import ClusterInfo
@@ -31,6 +33,13 @@ for envvar in "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_HOST", "POSTGRES_P
     os.environ[envvar] = ""
 
 from rs_dpr_service.main import app
+
+
+@pytest.fixture(autouse=True)
+def blockbuster() -> Iterator[BlockBuster]:
+    """Detect blocking calls in asyncio event loops."""
+    with blockbuster_ctx() as checker:
+        yield checker
 
 
 def get_cluster_info():
