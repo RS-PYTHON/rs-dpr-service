@@ -17,6 +17,7 @@ Implementation of EOPF processors based on GenericProcessor.
 Processors: S1L0, S3L0, S1ARD, S3OLCI.
 """
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -28,9 +29,14 @@ from rs_dpr_service.processors.generic_processor import GenericProcessor
 CONFIG_DIR = Path(__file__).parent.parent.parent / "config"
 
 
-def _load_tasktable(filename: str) -> dict:
+def _read_tasktable(filename: str) -> dict:
     with open(CONFIG_DIR / filename, encoding="utf-8") as f:
         return json.load(f)
+
+
+async def _load_tasktable(filename: str) -> dict:
+    """Read the tasktable file in a thread to not block the event loop."""
+    return await asyncio.to_thread(_read_tasktable, filename)
 
 
 class MockupProcessor(GenericProcessor):
@@ -48,7 +54,7 @@ class MockupProcessor(GenericProcessor):
 
     async def get_tasktable(self):
         """Return the EOPF tasktable"""
-        return _load_tasktable("TaskTable_MOCKUP_generated_by_rs_python_v1.json")
+        return await _load_tasktable("TaskTable_MOCKUP_generated_by_rs_python_v1.json")
 
 
 class S1L0Processor(GenericProcessor):
@@ -68,7 +74,7 @@ class S1L0Processor(GenericProcessor):
 
     async def get_tasktable(self):
         """Return the EOPF tasktable"""
-        return _load_tasktable("TaskTable_S1_L0_generated_by_rs_python_v1.json")
+        return await _load_tasktable("TaskTable_S1_L0_generated_by_rs_python_v1.json")
 
 
 class S3L0Processor(GenericProcessor):
@@ -88,7 +94,7 @@ class S3L0Processor(GenericProcessor):
 
     async def get_tasktable(self):
         """Return the EOPF tasktable"""
-        return _load_tasktable("TaskTable_S3_L0_generated_by_rs_python_v1.json")
+        return await _load_tasktable("TaskTable_S3_L0_generated_by_rs_python_v1.json")
 
 
 class S1ARDProcessor(GenericProcessor):
@@ -110,7 +116,7 @@ class S1ARDProcessor(GenericProcessor):
 
     async def get_tasktable(self):
         """Return the EOPF tasktable"""
-        return _load_tasktable("TaskTable_S1_ARD_generated_by_rs_python_v1.json")
+        return await _load_tasktable("TaskTable_S1_ARD_generated_by_rs_python_v1.json")
 
 
 class S3L1OLCIProcessor(GenericProcessor):
@@ -130,7 +136,7 @@ class S3L1OLCIProcessor(GenericProcessor):
 
     async def get_tasktable(self):
         """Return the EOPF tasktable"""
-        return _load_tasktable("TaskTable_S3_L1OLCI_generated_by_rs_python_v1.json")
+        return await _load_tasktable("TaskTable_S3_L1OLCI_generated_by_rs_python_v1.json")
 
 
 class S3L2OLCIProcessor(GenericProcessor):
@@ -150,7 +156,7 @@ class S3L2OLCIProcessor(GenericProcessor):
 
     async def get_tasktable(self):
         """Return the EOPF tasktable"""
-        return _load_tasktable("TaskTable_S3_L2OLCI_generated_by_rs_python_v1.json")
+        return await _load_tasktable("TaskTable_S3_L2OLCI_generated_by_rs_python_v1.json")
 
 
 class CRIL0Processor(GenericProcessor):
@@ -170,4 +176,4 @@ class CRIL0Processor(GenericProcessor):
 
     async def get_tasktable(self):
         """Return the EOPF tasktable"""
-        return _load_tasktable("TaskTable_CRI_L0_generated_by_rs_python_v1.json")
+        return await _load_tasktable("TaskTable_CRI_L0_generated_by_rs_python_v1.json")
