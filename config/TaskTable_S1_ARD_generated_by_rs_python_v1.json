@@ -823,6 +823,9 @@
           },
           "output_products": {
             "gslcs": "pipeline_output"
+          },
+          "parameters": {
+            "include_phase": true
           }
         }
       ]
@@ -1013,6 +1016,9 @@
           },
           "output_products": {
             "gslcs": "pipeline_output"
+          },
+          "parameters": {
+            "include_phase": true
           }
         }
       ]
