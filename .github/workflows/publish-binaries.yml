@@ -131,43 +131,8 @@ jobs:
           pattern: rs_dpr_service-*.whl
           path: ./build_context_path
       - name: Copy Dockerfile requirements
-        run: cp -t ./build_context_path ./.github/scripts/layer-cleanup.sh ./.github/scripts/restore-apt.sh
-
-      - name: Handle debug mode
-        env:
-          DEBUG_MODE: ${{ needs.set-binary-env.outputs.debug_mode }}
-          BRANCH_NAME: ${{ needs.set-binary-env.outputs.branch_name }}
-          DOCKERFILE: ./.github/Dockerfile
-        run: |
-          set -x
-
-          # Replace some parts of the Dockerfile depending on wether we're in debug mode or not.
-          # It would be cleaner to use 'if' blocks in the Dockerfile but this doesn't exist...
-          if [[ $DEBUG_MODE == true ]]; then
-            cp -t ./build_context_path ./.github/scripts/git_debug_image.sh
-            commands=$(cat << EOF
-          USER root
-          COPY ./git_debug_image.sh ./restore-apt.sh /usr/local/bin/
-          # Use ';' not '&&' because they are not well handled by awk.
-          RUN set -e; \
-              cd /usr/local/bin/; \
-              chmod u+x ./git_debug_image.sh ./restore-apt.sh; \
-              ./git_debug_image.sh $BRANCH_NAME; \
-              rm -f ./git_debug_image.sh ./restore-apt.sh
-          WORKDIR /home/user/rs-dpr-service
-          EOF
-            )
-            # Use awk instead of sed for multiline replace, see: https://stackoverflow.com/a/10107668
-            awk -v r="$commands" '{gsub(/# \[DEBUG_MODE_COMMANDS\]/,r)}1' $DOCKERFILE > tmp
-            mv tmp $DOCKERFILE
-            sed -i "s@\[DEBUG_MODE_RELOAD\]@--reload@g" $DOCKERFILE
-
-          # No debug mode: just remove these tags from the dockerfile
-          else
-            sed -i "s@# \[DEBUG_MODE_COMMANDS\]@@g" $DOCKERFILE
-            sed -i "s@, \"\[DEBUG_MODE_RELOAD\]\"@@g" $DOCKERFILE
-          fi
-          cat $DOCKERFILE
+        # git_debug_image.sh is only used by the Dockerfile when DEBUG_MODE=true
+        run: cp -t ./build_context_path ./.github/scripts/layer-cleanup.sh ./.github/scripts/restore-apt.sh ./.github/scripts/git_debug_image.sh
 
       - run: ls ./build_context_path
       - id: publish-docker
@@ -183,6 +148,8 @@ jobs:
           build_args: |
             PYTHON_VERSION=${{ matrix.python_version }}
             DASK_VERSION=${{ matrix.dask_version }}
+            DEBUG_MODE=${{ needs.set-binary-env.outputs.debug_mode }}
+            BRANCH_NAME=${{ needs.set-binary-env.outputs.branch_name }}
 
       - name: Check package versions in the docker image
         env:

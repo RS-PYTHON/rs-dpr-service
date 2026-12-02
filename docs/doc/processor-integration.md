@@ -86,7 +86,7 @@ into:
   stored in the [default settings](https://github.com/RS-PYTHON/rs-client-libraries/blob/develop/docs/doc/advanced/customise-dpr-flow.md#default-settings-of-the-processing-flows)
   Prefect variable of the processing, `<processing_id>-default-setting`,
 - the **specific parameters** of each run, that are parameters of the flow: the owner (`env_args`), the input
-  products defined in the task table, and the workflow (`force_systematic`).
+  products defined in the task table, and the workflow (`process.force_systematic` in `env_args`).
 
 ### Step 7: check the storage configuration
 
