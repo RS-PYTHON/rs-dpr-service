@@ -36,7 +36,7 @@
                 {
                     "name": "S3OLCIL0_2",
                     "mode": "always",
-                    "mandatory": true
+                    "mandatory": false
                 },
                 {
                     "name": "S3OLCIL0_3",
