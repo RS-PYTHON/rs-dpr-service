@@ -108,6 +108,25 @@ def test_build_runner_env_maps_the_user_input_and_the_service_env(monkeypatch):
         build_runner_env(JOB_ID, "s3l0", {"s3_config_dir": "x"}, cluster_info, "http://gateway")
 
 
+def test_local_runner_env_uses_local_auth_without_exposing_credentials(monkeypatch):
+    """Local drivers use basic authentication, with credentials supplied by the Job Secret."""
+    monkeypatch.setattr("rs_dpr_service.processing_job.LOCAL_MODE", True)
+    monkeypatch.setenv("LOCAL_DASK_USERNAME", "local-user")
+    monkeypatch.setenv("LOCAL_DASK_PASSWORD", "local-password")
+    env = build_runner_env(JOB_ID, "mockup", DATA, get_cluster_info(), "http://gateway")
+    assert env["RSPY_LOCAL_MODE"] == "true"
+    assert "LOCAL_DASK_USERNAME" not in env
+    assert "LOCAL_DASK_PASSWORD" not in env
+
+
+def test_local_mode_uses_kubernetes_jobs_by_default(monkeypatch):
+    monkeypatch.delenv("DPR_PROCESSING_IN_KUBERNETES_JOB", raising=False)
+    monkeypatch.setattr("rs_dpr_service.processors.generic_processor.LOCAL_MODE", True)
+    assert GenericProcessor.runs_in_kubernetes_job()
+    monkeypatch.setenv("DPR_PROCESSING_IN_KUBERNETES_JOB", "false")
+    assert not GenericProcessor.runs_in_kubernetes_job()
+
+
 @pytest.fixture(name="launcher")
 def launcher_fixture(mocker):
     """Launcher with mocked Kubernetes APIs."""
@@ -121,7 +140,7 @@ def test_submit_creates_the_token_secret_owned_by_the_job(launcher):
     """The JupyterHub token is in a secret deleted with the Job."""
     launcher.batch.create_namespaced_job.return_value = NS(metadata=NS(uid="uid-1"))
 
-    name = launcher.submit(JOB_ID, "mockup", "image:tag", {"JOB_ID": JOB_ID}, "user-token")
+    name = launcher.submit(JOB_ID, "mockup", "image:tag", {"JOB_ID": JOB_ID}, {"JUPYTERHUB_API_TOKEN": "user-token"})
 
     secret = launcher.core.create_namespaced_secret.call_args.args[1]
     assert name == JOB_NAME
@@ -130,12 +149,19 @@ def test_submit_creates_the_token_secret_owned_by_the_job(launcher):
     assert (owner["kind"], owner["name"], owner["uid"]) == ("Job", JOB_NAME, "uid-1")
 
 
+def test_submit_creates_local_credentials_secret(launcher):
+    launcher.batch.create_namespaced_job.return_value = NS(metadata=NS(uid="uid-1"))
+    credentials = {"LOCAL_DASK_USERNAME": "local-user", "LOCAL_DASK_PASSWORD": "local-password"}
+    launcher.submit(JOB_ID, "mockup", "image:tag", {}, credentials)
+    assert launcher.core.create_namespaced_secret.call_args.args[1]["stringData"] == credentials
+
+
 def test_submit_deletes_the_secret_when_the_job_creation_fails(launcher):
     """No secret is left when the Job cannot be created."""
     launcher.batch.create_namespaced_job.side_effect = ApiException(status=403)
 
     with pytest.raises(ApiException):
-        launcher.submit(JOB_ID, "mockup", "image:tag", {}, "user-token")
+        launcher.submit(JOB_ID, "mockup", "image:tag", {}, {"JUPYTERHUB_API_TOKEN": "user-token"})
 
     launcher.core.delete_namespaced_secret.assert_called_once_with(JOB_NAME, "processing")
 
@@ -212,7 +238,32 @@ def test_manage_processing_job_runs_the_job_with_the_dask_cluster_image(mocker, 
     if image:
         args = launcher.submit.call_args.args
         assert args[2] == "image:tag"
-        assert args[4] == "token"
+        assert args[4] == {"JUPYTERHUB_API_TOKEN": "token"}
         launcher.wait.assert_called_once_with(JOB_NAME, processor.job_logger.job_id)
     else:
         launcher.submit.assert_not_called()
+
+
+def test_manage_processing_job_supplies_local_credentials(mocker, monkeypatch):
+    @contextmanager
+    def fake_span(*_args, **_kwargs):
+        yield mocker.Mock()
+
+    monkeypatch.setattr("rs_dpr_service.processors.generic_processor.LOCAL_MODE", True)
+    monkeypatch.setenv("LOCAL_DASK_USERNAME", "local-user")
+    monkeypatch.setenv("LOCAL_DASK_PASSWORD", "local-password")
+    monkeypatch.setenv("DASK_GATEWAY_EOPF_MOCKUP_ADDRESS", "http://gateway")
+    mocker.patch("rs_dpr_service.processors.generic_processor.start_span", side_effect=fake_span)
+    launcher = mocker.patch("rs_dpr_service.processors.generic_processor.ProcessingJobLauncher").return_value
+    processor = GenericProcessor(db_process_manager=mocker.Mock(), cluster_info=get_cluster_info())
+    mocker.patch.object(processor.job_logger, "log_job_execution")
+    mocker.patch.object(
+        processor.cluster_handler,
+        "resolve_cluster",
+        return_value=NS(name="local.cluster", options={"image": "image"}),
+    )
+    processor.manage_processing_job(DATA)
+    assert launcher.submit.call_args.args[4] == {
+        "LOCAL_DASK_USERNAME": "local-user",
+        "LOCAL_DASK_PASSWORD": "local-password",
+    }

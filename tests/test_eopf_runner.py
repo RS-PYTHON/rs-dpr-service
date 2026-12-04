@@ -39,6 +39,7 @@ def test_runner_imports_from_image_subset_without_service(tmp_path):
         "utils/settings.py",
         "utils/logging.py",
         "utils/init_opentelemetry.py",
+        "utils/probes.py",
     ):
         destination = tmp_path / "rs_dpr_service" / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -108,6 +109,21 @@ def test_main_rejects_missing_environment_before_starting(runner_env, monkeypatc
     with pytest.raises(ValueError, match="DASK_CLUSTER_INSTANCE"):
         eopf_runner.main()
     caller.assert_not_called()
+
+
+def test_main_accepts_local_gateway_credentials_without_jupyter_token(runner_env, monkeypatch, mocker):
+    monkeypatch.setattr(eopf_runner.settings, "LOCAL_MODE", True)
+    monkeypatch.delenv("JUPYTERHUB_API_TOKEN")
+    monkeypatch.setenv("LOCAL_DASK_USERNAME", "local-user")
+    monkeypatch.setenv("LOCAL_DASK_PASSWORD", "local-password")
+    caller = mocker.patch.object(eopf_runner, "ProcessorCaller")
+
+    eopf_runner.main()
+
+    caller.return_value.run_processor.assert_called_once_with()
+    monkeypatch.delenv("LOCAL_DASK_PASSWORD")
+    with pytest.raises(ValueError, match="LOCAL_DASK_PASSWORD"):
+        eopf_runner.main()
 
 
 def test_main_prepares_local_payload_and_runs_eopf(runner_env, monkeypatch, mocker, tmp_path, caplog):
