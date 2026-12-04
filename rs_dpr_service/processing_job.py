@@ -1,0 +1,388 @@
+# Copyright 2023-2026 Airbus, CS Group
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+Run the EOPF processors in Kubernetes Jobs: one Job per processing.
+
+The Job runs rs_dpr_service.runner.eopf_runner, the EOPF driver, which connects to the existing
+Dask cluster of the processor. rs-dpr-service creates the Job, follows its status and its logs,
+and deletes it on cancellation.
+"""
+
+import copy
+import json
+import logging
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+from kubernetes import client, config, watch
+from kubernetes.client.exceptions import ApiException
+
+from rs_dpr_service.dask.call_dask import ClusterInfo
+from rs_dpr_service.utils.logging import Logging
+from rs_dpr_service.utils.settings import LOCAL_MODE
+
+logger = Logging.default(__name__)
+
+# Logger of the Job pod log lines. rs_dpr_service.main attaches the job log handler to it.
+POD_LOGS_LOGGER = "rs_dpr_service.processing_job.pod_logs"
+pod_logger = logging.getLogger(POD_LOGS_LOGGER)
+
+DEFAULT_CONFIG_PATH = Path(__file__).parent.parent / "config" / "processing_job.yaml"
+
+CONTAINER_NAME = "eopf-runner"
+RUNNER_COMMAND = ["python", "-u", "-m", "rs_dpr_service.runner.eopf_runner"]
+
+
+# Container waiting reasons that Kubernetes retries forever: fail the processing instead of waiting.
+FATAL_WAITING_REASONS = ["ImagePullBackOff", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError"]
+
+# Environment variables of the service copied to the runner when they are set
+COPIED_ENV_VARS = ("S3_ENDPOINT", "S3_REGION", "PREFECT_BUCKET_NAME", "PREFECT_BUCKET_FOLDER", "TEMPO_ENDPOINT")
+
+
+class ProcessingJobError(RuntimeError):
+    """The processing Kubernetes Job failed or could not be run."""
+
+
+@dataclass
+class ProcessingJobSettings:
+    """
+    Deployment settings of the processing Jobs.
+
+    Attributes:
+        namespace: namespace of the Jobs, which must contain the S3 secret and the image pull secrets
+        config_path: path of the Job template configuration
+        s3_secret_name: secret with the S3_ACCESSKEY and S3_SECRETKEY keys used by the runner
+        poll_seconds: delay between two Job status checks
+    """
+
+    namespace: str
+    config_path: Path
+    s3_secret_name: str
+    poll_seconds: float = 5.0
+
+    @classmethod
+    def from_env(cls) -> "ProcessingJobSettings":
+        """Read the settings from the environment variables."""
+        s3_secret_name = os.environ.get("DPR_PROCESSING_JOB_S3_SECRET", "")
+        if not s3_secret_name:
+            raise ProcessingJobError("DPR_PROCESSING_JOB_S3_SECRET is not set")
+        return cls(
+            namespace=os.environ.get("DPR_PROCESSING_JOB_NAMESPACE", "processing"),
+            config_path=Path(os.environ.get("DPR_PROCESSING_JOB_CONFIG", DEFAULT_CONFIG_PATH)),
+            s3_secret_name=s3_secret_name,
+            poll_seconds=float(os.environ.get("DPR_PROCESSING_JOB_POLL_SECONDS", "5")),
+        )
+
+
+def k8s_job_name(job_id: str) -> str:
+    """Return the deterministic Kubernetes name (Job and Secret) of a dpr-service job."""
+    name = re.sub(r"[^a-z0-9-]+", "-", f"dpr-{job_id}".lower()).strip("-")
+    return name[:63].rstrip("-")
+
+
+def load_job_config(path: Path) -> dict:
+    """Load and check the Job template configuration."""
+    with open(path, encoding="utf-8") as opened:
+        job_config = yaml.safe_load(opened) or {}
+    template = job_config.get("template")
+    if not isinstance(template, dict) or template.get("kind") != "Job":
+        raise ProcessingJobError(f"{str(path)!r} must contain a 'template' Kubernetes Job")
+    job_config.setdefault("resources", {})
+    return job_config
+
+
+def build_runner_env(
+    job_id: str,
+    processor_name: str,
+    data: dict,
+    cluster_info: ClusterInfo,
+    dask_gateway_address: str,
+    trace_carrier: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """
+    Return the environment variables of the runner, except the secrets.
+
+    Args:
+        job_id: dpr-service job id, used in the runner logs and the report directory
+        processor_name: dpr-service processor name
+        data: user input of the processing (s3_config_dir, payload_subpath, s3_report_dir, ...)
+        cluster_info: resolved Dask cluster, with its instance name
+        dask_gateway_address: Dask Gateway address
+        trace_carrier: OpenTelemetry context (traceparent, tracestate) of the caller
+    """
+    try:
+        env = {
+            "JOB_ID": job_id,
+            "PROCESSOR_NAME": processor_name,
+            "RSPY_LOCAL_MODE": "true" if LOCAL_MODE else "false",
+            "S3_CONFIG_DIR": data["s3_config_dir"],
+            "PAYLOAD_SUBPATH": data["payload_subpath"],
+            "S3_REPORT_DIR": data["s3_report_dir"],
+            "DASK_GATEWAY_ADDRESS": dask_gateway_address,
+            "DASK_CLUSTER_INSTANCE": cluster_info.cluster_instance or "",
+            "DASK_CLUSTER_LABEL": cluster_info.cluster_label,
+        }
+    except KeyError as error:
+        raise ProcessingJobError(f"Missing processing input: {error}") from error
+    if experimental_config := data.get("experimental_config"):
+        env["EXPERIMENTAL_CONFIG"] = json.dumps(experimental_config)
+    for key in COPIED_ENV_VARS:
+        if value := os.environ.get(key):
+            env[key] = value
+    for key, value in os.environ.items():
+        if key.startswith("OTEL_"):
+            env[key] = value
+    for key, value in (trace_carrier or {}).items():
+        env[key.upper()] = value
+    return env
+
+
+def build_job_manifest(  # pylint: disable=too-many-arguments
+    job_config: dict,
+    *,
+    job_id: str,
+    processor_name: str,
+    image: str,
+    env: dict[str, str],
+    namespace: str,
+    s3_secret_name: str,
+) -> dict:
+    """
+    Return the Job manifest: the configured template with the fields of this processing.
+
+    The values are set in the parsed manifest, never substituted in the YAML text, so the user input
+    cannot change the manifest structure.
+    """
+    manifest = copy.deepcopy(job_config["template"])
+    name = k8s_job_name(job_id)
+    labels = {
+        "rs-python.eu/dpr-job-id": name.removeprefix("dpr-"),
+        "rs-python.eu/dpr-processor": processor_name,
+        "app.kubernetes.io/component": CONTAINER_NAME,
+        "app.kubernetes.io/managed-by": "rs-dpr-service",
+    }
+
+    metadata = manifest.setdefault("metadata", {})
+    metadata["name"] = name
+    metadata["namespace"] = namespace
+    metadata.setdefault("labels", {}).update(labels)
+
+    pod_template = manifest.setdefault("spec", {}).setdefault("template", {})
+    pod_template.setdefault("metadata", {}).setdefault("labels", {}).update(labels)
+    pod_spec = pod_template.setdefault("spec", {})
+    containers = pod_spec.setdefault("containers", [])
+    container = next((item for item in containers if item.get("name") == CONTAINER_NAME), None)
+    if container is None:
+        container = {"name": CONTAINER_NAME}
+        containers.insert(0, container)
+
+    container["image"] = image
+    container["command"] = RUNNER_COMMAND
+    container.pop("args", None)
+    # Keep the static env vars of the template, unless this processing sets them
+    container["env"] = [item for item in container.get("env", []) if item.get("name") not in env]
+    container["env"] += [{"name": key, "value": value} for key, value in env.items()]
+    container["envFrom"] = [
+        *container.get("envFrom", []),
+        {"secretRef": {"name": s3_secret_name}},
+        {"secretRef": {"name": name}},
+    ]
+    if resources := job_config["resources"].get(processor_name):
+        container["resources"] = copy.deepcopy(resources)
+    return manifest
+
+
+def describe_pod_failure(pod: Any) -> str:
+    """Return the termination or waiting reason of the runner container, if any."""
+    for status in (pod.status.container_statuses or []) if pod and pod.status else []:
+        if status.name != CONTAINER_NAME:
+            continue
+        if terminated := status.state.terminated:
+            if terminated.reason == "OOMKilled":
+                return (
+                    "the EOPF driver ran out of memory (OOMKilled). Increase the driver memory of this "
+                    "processor in the processing Job configuration"
+                )
+            return f"container terminated with exit code {terminated.exit_code} ({terminated.reason})"
+        if waiting := status.state.waiting:
+            return f"{waiting.reason}: {waiting.message}"
+    return ""
+
+
+class ProcessingJobLauncher:
+    """Create, follow and delete the processing Kubernetes Jobs."""
+
+    def __init__(
+        self,
+        settings: ProcessingJobSettings | None = None,
+        batch_api: client.BatchV1Api | None = None,
+        core_api: client.CoreV1Api | None = None,
+    ):
+        self.settings = settings or ProcessingJobSettings.from_env()
+        if batch_api is None or core_api is None:
+            load_kubernetes_config()
+        self.batch = batch_api or client.BatchV1Api()
+        self.core = core_api or client.CoreV1Api()
+
+    def submit(
+        self,
+        job_id: str,
+        processor_name: str,
+        image: str,
+        env: dict[str, str],
+        credentials: dict[str, str],
+    ) -> str:
+        """
+        Create the Job and its secret. Return the Job name.
+
+        The secret is owned by the Job, so Kubernetes deletes it with the Job.
+        """
+        namespace = self.settings.namespace
+        manifest = build_job_manifest(
+            load_job_config(self.settings.config_path),
+            job_id=job_id,
+            processor_name=processor_name,
+            image=image,
+            env=env,
+            namespace=namespace,
+            s3_secret_name=self.settings.s3_secret_name,
+        )
+        name = manifest["metadata"]["name"]
+        secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "Opaque",
+            "metadata": {"name": name, "namespace": namespace, "labels": manifest["metadata"]["labels"]},
+            "stringData": credentials,
+        }
+        # Create the secret first, else the pod could start without it
+        self.core.create_namespaced_secret(namespace, secret)
+        try:
+            job = self.batch.create_namespaced_job(namespace, manifest)
+            owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name, "uid": job.metadata.uid}
+            self.core.patch_namespaced_secret(name, namespace, {"metadata": {"ownerReferences": [owner]}})
+        except Exception:
+            self._delete(name, ignore_errors=True)
+            raise
+        logger.info(f"[JOB:{job_id}] Kubernetes Job {name!r} created with image {image!r}")
+        return name
+
+    def wait(self, name: str, job_id: str) -> None:
+        """
+        Wait for the end of the Job and relay the logs of its pod.
+
+        Raises:
+            ProcessingJobError: the Job failed, was deleted, or its pod cannot start.
+        """
+        namespace = self.settings.namespace
+        log_thread: threading.Thread | None = None
+        try:
+            while True:
+                try:
+                    job = self.batch.read_namespaced_job_status(name, namespace)
+                except ApiException as error:
+                    if error.status == 404:
+                        raise ProcessingJobError(f"Kubernetes Job {name!r} was deleted") from error
+                    raise
+                pod = self._get_pod(name)
+
+                if log_thread is None and pod and pod.status.phase in ("Running", "Succeeded", "Failed"):
+                    log_thread = threading.Thread(
+                        target=self._relay_logs,
+                        args=(pod.metadata.name, job_id),
+                        daemon=True,
+                    )
+                    log_thread.start()
+
+                if job.status.succeeded:
+                    return
+                failed = next(
+                    (cond for cond in job.status.conditions or [] if cond.type == "Failed" and cond.status == "True"),
+                    None,
+                )
+                if failed:
+                    reason = describe_pod_failure(pod) or f"{failed.reason}: {failed.message}"
+                    raise ProcessingJobError(f"Kubernetes Job {name!r} failed: {reason}")
+                self._check_pod_can_start(name, pod)
+                time.sleep(self.settings.poll_seconds)
+        finally:
+            # Let the last log lines arrive before the job status changes
+            if log_thread:
+                log_thread.join(timeout=30)
+
+    def delete(self, job_id: str) -> bool:
+        """Delete the Job of a dpr-service job, which stops its pod. Return False if not found."""
+        return self._delete(k8s_job_name(job_id))
+
+    def _delete(self, name: str, ignore_errors: bool = False) -> bool:
+        namespace = self.settings.namespace
+        found = False
+        for delete in (
+            lambda: self.batch.delete_namespaced_job(name, namespace, propagation_policy="Background"),
+            lambda: self.core.delete_namespaced_secret(name, namespace),
+        ):
+            try:
+                delete()
+                found = True
+            except ApiException as error:
+                if error.status != 404 and not ignore_errors:
+                    raise
+        return found
+
+    def _get_pod(self, name: str) -> Any:
+        pods = self.core.list_namespaced_pod(
+            self.settings.namespace,
+            label_selector=f"batch.kubernetes.io/job-name={name}",
+        ).items
+        # backoffLimit is 0, but a pod can be replaced if its node disappears: follow the newest one
+        return max(pods, key=lambda pod: pod.metadata.creation_timestamp, default=None)
+
+    def _check_pod_can_start(self, name: str, pod: Any):
+        if not pod or pod.status.phase != "Pending":
+            return
+        for status in pod.status.container_statuses or []:
+            if status.state.waiting and status.state.waiting.reason in FATAL_WAITING_REASONS:
+                self._delete(name, ignore_errors=True)
+                raise ProcessingJobError(f"Kubernetes Job {name!r} cannot start: {describe_pod_failure(pod)}")
+
+    def _relay_logs(self, pod_name: str, job_id: str):
+        """Send the runner log lines to the job log stream."""
+        job_tag = f"[JOB:{job_id}]"
+        try:
+            for line in watch.Watch().stream(
+                self.core.read_namespaced_pod_log,
+                name=pod_name,
+                namespace=self.settings.namespace,
+                container=CONTAINER_NAME,
+                follow=True,
+            ):
+                pod_logger.info(line if job_tag in line else f"{job_tag} {line}")
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception(f"{job_tag} Failed to read the logs of pod {pod_name!r}")
+
+
+def load_kubernetes_config():
+    """Use the service account of the pod, or the local kube config for debugging."""
+    try:
+        config.load_incluster_config()
+    except config.ConfigException:
+        config.load_kube_config()

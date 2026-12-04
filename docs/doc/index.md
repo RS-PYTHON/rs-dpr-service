@@ -96,6 +96,103 @@ concurrent jobs as threads in the cluster would hold all the threads, and wait f
 
 The cancellation of a job sets a Dask event that makes the worker kill the EOPF sub-process.
 
+### Execution in a Kubernetes Job
+
+When `DPR_PROCESSING_IN_KUBERNETES_JOB` is true (default outside the local mode), rs-dpr-service no longer submits
+the EOPF main code to a Dask worker: it creates one Kubernetes Job per execution, that runs the
+[standalone driver](#experimental-standalone-driver) and connects to the Dask cluster of the processor as a client.
+The SAFE to Zarr conversion and the local mode (`RSPY_LOCAL_MODE` or local Dask cluster) keep the Dask task path.
+
+```mermaid
+flowchart LR
+    dpr["rs-dpr-service pod"]
+    job["Job pod: eopf_runner<br/>(EOPF main code, Dask client)"]
+    subgraph cluster["Dask cluster of the processor"]
+        scheduler["Dask scheduler"]
+        workers["Dask workers"]
+    end
+    dpr -- "1. create Job + token secret" --> job
+    dpr -. "2. Job status, Pod logs" .-> job
+    job -- "3. processing tasks" --> scheduler --> workers
+```
+
+1. rs-dpr-service looks up the Dask cluster through Dask Gateway, without connecting to it, and uses its `image`
+   option as the Job image: the driver and the workers always have the same EOPF, processor, Python and Dask versions.
+2. It builds the Job from the `template` of `config/processing_job.yaml` (or of the file given by
+   `DPR_PROCESSING_JOB_CONFIG`). The request values are set in the parsed manifest, never substituted in the YAML
+   text. The container resources come from the `resources` entry of the processor (`s3l0`, `s1l0`, `mockup`...,
+   see `get_processor_name`), or from the template.
+3. The JupyterHub token of the request goes in a Secret created for the Job and owned by it, so that Kubernetes
+   deletes it with the Job. The S3 credentials come from the existing Secret named by `DPR_PROCESSING_JOB_S3_SECRET`.
+4. rs-dpr-service polls the Job status every `DPR_PROCESSING_JOB_POLL_SECONDS` seconds (default 5) and relays the
+   Pod logs to the job logs. It reports an explicit error for an OOM-killed driver or an image pull error.
+5. The cancellation (`DELETE /dpr/jobs/{job_id}`) deletes the Job: the runner receives SIGTERM and stops EOPF.
+
+| Environment variable | Default | Description |
+|---|---|---|
+| `DPR_PROCESSING_IN_KUBERNETES_JOB` | `true`, `false` in local mode | Run the processors in Kubernetes Jobs. |
+| `DPR_PROCESSING_JOB_NAMESPACE` | `processing` | Namespace of the Jobs. |
+| `DPR_PROCESSING_JOB_S3_SECRET` | (required) | Secret with the `S3_ACCESSKEY` and `S3_SECRETKEY` keys. |
+| `DPR_PROCESSING_JOB_CONFIG` | `config/processing_job.yaml` | Job template and resources by processor. |
+| `DPR_PROCESSING_JOB_POLL_SECONDS` | `5` | Job status polling period. |
+
+The service account of rs-dpr-service needs, in the Job namespace: `create` and `delete` on `jobs`, `get` on
+`jobs/status`, `create`, `patch` and `delete` on `secrets`, `list` on `pods` and `get` on `pods/log`. The
+rs-dpr-service Helm chart creates them with `processingJob.enabled` (default `true`).
+
+### Experimental standalone driver
+
+The experimental `rs_dpr_service.runner.eopf_runner` module prepares the payload and starts EOPF outside a Dask
+worker. The rs-workflow-env Dask base image build includes it in both `k8s` and `local` images; these base images
+and their derived processor images must be rebuilt before use. rs-dpr-service runs it in Kubernetes Jobs (see
+[Execution in a Kubernetes Job](#execution-in-a-kubernetes-job)). Its entry point is:
+
+```shell
+python -m rs_dpr_service.runner.eopf_runner
+```
+
+The Job must supply these non-empty environment variables:
+
+- `JOB_ID`, `PROCESSOR_NAME`;
+- `S3_CONFIG_DIR`, `PAYLOAD_SUBPATH`, `S3_REPORT_DIR`: configuration directory, payload path relative to it, and
+  report destination;
+- `S3_ACCESSKEY`, `S3_SECRETKEY`, `S3_ENDPOINT`, `S3_REGION`: access to the configuration and report storage;
+- `DASK_GATEWAY_ADDRESS`, `DASK_CLUSTER_INSTANCE`, `DASK_CLUSTER_LABEL`;
+- `JUPYTERHUB_API_TOKEN`, or `LOCAL_DASK_USERNAME` and `LOCAL_DASK_PASSWORD` when `RSPY_LOCAL_MODE` is enabled.
+
+Supply credentials through a secret, not through the container command or image. Optional `TRACEPARENT`,
+`TRACESTATE`, `TEMPO_ENDPOINT` and other OpenTelemetry environment variables propagate tracing. The payload must
+contain its actual product storage options, not the masked version displayed in a Prefect artifact. The runner
+reports masked credentials as an error instead of assuming all products use the configuration bucket's credentials.
+It forwards SIGTERM to EOPF, forwards EOPF output to the Pod logs, and reports a nonzero exit on failure or
+cancellation. For a local configuration directory, the runner modifies the payload in place.
+
+The manual prototype in `rs_dpr_service/dask/test_job.yaml` invokes this module directly. It uses the Pod UID
+as `JOB_ID` and includes it in the S3 report destination to keep execution reports separate. Before deploying,
+check the processor image tag, existing Dask cluster instance, configuration location and Kubernetes secret.
+The secret must supply `S3_ACCESSKEY`, `S3_SECRETKEY` and `JUPYTERHUB_API_TOKEN`.
+Unlike the old inline prototype, this Job does not replace masked product credentials: the payload stored in S3
+must be the original, unmasked payload. Never commit that credential-bearing payload.
+
+```shell
+kubectl create -f rs_dpr_service/dask/test_job.yaml
+kubectl logs -n processing -f job/test-job
+kubectl wait -n processing --for=condition=complete job/test-job --timeout=30m
+```
+
+The runner downloads the configuration, prepares credentials and the Dask context, launches EOPF and uploads
+reports. The Job's success/failure reflects the runner exit status; it does not create an OGC job record.
+For a subsequent execution, delete the previous Job only after it has finished, then create it again.
+Check `kubectl describe job -n processing test-job` and Pod logs if the completion wait times out.
+
+The base image build copies the runner plus `utils/settings.py`, `utils/logging.py` and
+`utils/init_opentelemetry.py`, preserving the `rs_dpr_service` package layout. This reuses the service helpers
+without installing the service and its database dependencies. `runner/runner_requirements.txt` lists the runtime
+dependencies, including FastAPI and the instrumentation modules imported by the shared OpenTelemetry helper.
+EOPF, the processor and `opentelemetry-instrumentation-eopf` remain supplied by the derived processor image;
+Python, Dask and Gateway versions remain controlled by the image build. Do not install the full service wheel
+in the processor image: its dependency constraints can replace the processor's Python/Dask environment.
+
 ### Payload file
 
 The payload files follow the format of EOPF CPM v3. Before triggering the processor, the Dask worker:

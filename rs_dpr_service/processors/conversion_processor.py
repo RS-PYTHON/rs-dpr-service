@@ -35,6 +35,9 @@ logger = Logging.default(__name__)
 class ConversionProcessor(GenericProcessor):
     """Runs an legacy product (safe format) conversion into new zarr format as a Dask job via subprocess."""
 
+    # The conversion is not an EOPF processing: it stays a Dask task
+    supports_kubernetes_job = False
+
     def __init__(self, db_process_manager: PostgreSQLManager, cluster_info: ClusterInfo):
         """
         Initialize Conversion Processor

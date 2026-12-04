@@ -46,7 +46,11 @@ from starlette.status import (
 
 from rs_dpr_service.dask.call_dask import ClusterInfo
 from rs_dpr_service.jobs_table import Base
-from rs_dpr_service.openapi_validation import validate_request, validate_response
+from rs_dpr_service.openapi_validation import (
+    validate_request,
+    validate_response,
+)
+from rs_dpr_service.processing_job import POD_LOGS_LOGGER, ProcessingJobLauncher
 from rs_dpr_service.processors.conversion_processor import ConversionProcessor
 from rs_dpr_service.processors.eopf_processors import (
     CRIL0Processor,
@@ -107,6 +111,8 @@ job_log_handler = JobLogHandler()
 job_log_handler.setLevel(logging.DEBUG)
 # Attach to the logger where dask_client.forward_logging sends worker logs
 logging.getLogger("rs_dpr_service.dask.call_dask").addHandler(job_log_handler)
+# Attach to the logger where the processing Job pod logs are relayed
+logging.getLogger(POD_LOGS_LOGGER).addHandler(job_log_handler)
 
 
 class DatabaseJobFormatError(Exception):
@@ -541,6 +547,13 @@ async def delete_job_endpoint(request: Request, job_id=Annotated[str, Path(..., 
     cancel_event = distributed.Event(CANCEL_JOB.format(job_id=job_id))
     if cancel_event.client:
         cancel_event.set()
+
+    # Delete the processing Job: its pod receives SIGTERM and the runner stops EOPF
+    if GenericProcessor.runs_in_kubernetes_job():
+        try:
+            await asyncio.to_thread(ProcessingJobLauncher().delete, job_id)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception(f"Failed to delete the processing Kubernetes Job of job {job_id!r}")
 
     try:
         job = app.state.process_manager.get_job(job_id)

@@ -560,11 +560,13 @@ def test_get_jobs_endpoint_returns_404_on_error(client, mocker):
     assert response.json()["detail"] == "get_jobs failed"
 
 
-def test_delete_job_endpoint_success(client, mocker):
+def test_delete_job_endpoint_success(client, mocker, monkeypatch):
     """Test the delete job endpoint when the job exists."""
     cancel_event = mocker.Mock()
     cancel_event.client = True
     mocker.patch("rs_dpr_service.main.distributed.Event", return_value=cancel_event)
+    monkeypatch.setenv("DPR_PROCESSING_IN_KUBERNETES_JOB", "true")
+    launcher = mocker.patch("rs_dpr_service.main.ProcessingJobLauncher")
     process_manager = mocker.Mock()
     client.app.state.process_manager = process_manager
     process_manager.get_job.return_value = copy.deepcopy(job_record("job-1"))
@@ -580,6 +582,7 @@ def test_delete_job_endpoint_success(client, mocker):
     assert response.status_code == 200
     assert response.json() == expected_job
     cancel_event.set.assert_called_once()
+    launcher.return_value.delete.assert_called_once_with("job-1")
     process_manager.delete_job.assert_called_once_with("job-1")
 
 

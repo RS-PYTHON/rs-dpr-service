@@ -29,16 +29,8 @@ class ExperimentalConfig(BaseModel):
 
         If disabled (by default), we use the Dask Gateway cluster and workers that have been initialized by RSPY.
 
-        If enabled in cluster mode, a nested Dask LocalCluster is initialized by EOPF inside the RSPY Dask Gateway.
-        The Dask Gateway should be set with a single worker, else we face unexpected behaviour. The EOPF LocalCluster
-        will run inside this single worker.
-
-        If enabled in local mode, the RSPY Dask Gateway is not used. We use only the EOPF LocalCluster.
-        Your local mode should use the docker image ghcr.io/rs-python/dask/<proc>/localcluster and not
-        ghcr.io/rs-python/rs-dpr-service_<version> because it contains both the rs-dpr-service and
-        the processor source code and dependencies.
-        We use this mode to be able to debug and put breakpoints in the EOPF and processor source
-        code.
+        With Kubernetes Jobs, the LocalCluster runs inside the driver pod. On the legacy Dask-task path,
+        it runs inside a worker, or inside rs-dpr-service when local mode is enabled.
         """
 
         enabled: bool = False  # Use False to disable

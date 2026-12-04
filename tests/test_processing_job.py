@@ -1,0 +1,269 @@
+# Copyright 2023-2026 Airbus, CS Group
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for rs_dpr_service.processing_job."""
+
+from contextlib import contextmanager
+from datetime import datetime
+from types import SimpleNamespace as NS
+
+import pytest
+from kubernetes.client.exceptions import ApiException
+from pygeoapi.util import JobStatus
+
+from rs_dpr_service.processing_job import (
+    DEFAULT_CONFIG_PATH,
+    ProcessingJobError,
+    ProcessingJobLauncher,
+    ProcessingJobSettings,
+    build_job_manifest,
+    build_runner_env,
+    load_job_config,
+)
+from rs_dpr_service.processors.generic_processor import GenericProcessor
+
+from .conftest import get_cluster_info
+
+JOB_ID = "3f2c9e5a-1b7d-11f1-8012-bf6acbdc1c55"
+JOB_NAME = f"dpr-{JOB_ID}"
+DATA = {
+    "s3_config_dir": "s3://bucket/config/",
+    "payload_subpath": "payload.yaml",
+    "s3_report_dir": "s3://bucket/reports/",
+}
+
+
+def runner_container(manifest: dict) -> dict:
+    """Return the runner container of a Job manifest."""
+    return manifest["spec"]["template"]["spec"]["containers"][0]
+
+
+def test_build_job_manifest_sets_the_processing_fields_and_keeps_the_template():
+    """The processing fields are set in the parsed template, the other template fields are kept."""
+    job_config = load_job_config(DEFAULT_CONFIG_PATH)
+    job_config["template"]["spec"]["template"]["spec"]["tolerations"] = [{"key": "role", "value": "driver"}]
+    # A value that would break a YAML text substitution
+    env = {"PAYLOAD_SUBPATH": "a.yaml\n  command: [sh]", "JOB_ID": JOB_ID}
+
+    manifest = build_job_manifest(
+        job_config,
+        job_id=JOB_ID,
+        processor_name="s3l0",
+        image="ghcr.io/rs-python/dask/l0/k8s:tag",
+        env=env,
+        namespace="processing",
+        s3_secret_name="rs-dpr-service-obs",
+    )
+
+    container = runner_container(manifest)
+    assert manifest["metadata"]["name"] == JOB_NAME
+    assert manifest["spec"]["backoffLimit"] == 0
+    assert manifest["spec"]["template"]["spec"]["tolerations"] == [{"key": "role", "value": "driver"}]
+    assert container["image"] == "ghcr.io/rs-python/dask/l0/k8s:tag"
+    assert container["command"] == ["python", "-u", "-m", "rs_dpr_service.runner.eopf_runner"]
+    assert {"name": "PAYLOAD_SUBPATH", "value": env["PAYLOAD_SUBPATH"]} in container["env"]
+    assert container["envFrom"] == [{"secretRef": {"name": "rs-dpr-service-obs"}}, {"secretRef": {"name": JOB_NAME}}]
+    assert container["resources"]["limits"]["memory"] == "4Gi"
+    # The template is not modified
+    assert "image" not in runner_container(job_config["template"])
+
+
+def test_build_runner_env_maps_the_user_input_and_the_service_env(monkeypatch):
+    """The runner env contains the user input and the service env, but no secret."""
+    monkeypatch.setenv("S3_ENDPOINT", "https://s3.example")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "rs.dpr")
+    cluster_info = get_cluster_info()
+    cluster_info.cluster_instance = "processing.abc"
+
+    env = build_runner_env(
+        JOB_ID,
+        "s3l0",
+        {**DATA, "experimental_config": {"local_files": {"local_dir": "/data"}}},
+        cluster_info,
+        "http://gateway",
+        {"traceparent": "00-abc-def-01"},
+    )
+
+    assert env["JOB_ID"] == JOB_ID
+    assert env["PAYLOAD_SUBPATH"] == "payload.yaml"
+    assert env["DASK_CLUSTER_INSTANCE"] == "processing.abc"
+    assert env["EXPERIMENTAL_CONFIG"] == '{"local_files": {"local_dir": "/data"}}'
+    assert env["S3_ENDPOINT"] == "https://s3.example"
+    assert env["OTEL_SERVICE_NAME"] == "rs.dpr"
+    assert env["TRACEPARENT"] == "00-abc-def-01"
+    assert "JUPYTERHUB_API_TOKEN" not in env
+
+    with pytest.raises(ProcessingJobError, match="payload_subpath"):
+        build_runner_env(JOB_ID, "s3l0", {"s3_config_dir": "x"}, cluster_info, "http://gateway")
+
+
+def test_local_runner_env_uses_local_auth_without_exposing_credentials(monkeypatch):
+    """Local drivers use basic authentication, with credentials supplied by the Job Secret."""
+    monkeypatch.setattr("rs_dpr_service.processing_job.LOCAL_MODE", True)
+    monkeypatch.setenv("LOCAL_DASK_USERNAME", "local-user")
+    monkeypatch.setenv("LOCAL_DASK_PASSWORD", "local-password")
+    env = build_runner_env(JOB_ID, "mockup", DATA, get_cluster_info(), "http://gateway")
+    assert env["RSPY_LOCAL_MODE"] == "true"
+    assert "LOCAL_DASK_USERNAME" not in env
+    assert "LOCAL_DASK_PASSWORD" not in env
+
+
+def test_local_mode_uses_kubernetes_jobs_by_default(monkeypatch):
+    monkeypatch.delenv("DPR_PROCESSING_IN_KUBERNETES_JOB", raising=False)
+    monkeypatch.setattr("rs_dpr_service.processors.generic_processor.LOCAL_MODE", True)
+    assert GenericProcessor.runs_in_kubernetes_job()
+    monkeypatch.setenv("DPR_PROCESSING_IN_KUBERNETES_JOB", "false")
+    assert not GenericProcessor.runs_in_kubernetes_job()
+
+
+@pytest.fixture(name="launcher")
+def launcher_fixture(mocker):
+    """Launcher with mocked Kubernetes APIs."""
+    settings = ProcessingJobSettings("processing", DEFAULT_CONFIG_PATH, "rs-dpr-service-obs", poll_seconds=0)
+    launcher = ProcessingJobLauncher(settings, batch_api=mocker.Mock(), core_api=mocker.Mock())
+    mocker.patch.object(launcher, "_relay_logs")
+    return launcher
+
+
+def test_submit_creates_the_token_secret_owned_by_the_job(launcher):
+    """The JupyterHub token is in a secret deleted with the Job."""
+    launcher.batch.create_namespaced_job.return_value = NS(metadata=NS(uid="uid-1"))
+
+    name = launcher.submit(JOB_ID, "mockup", "image:tag", {"JOB_ID": JOB_ID}, {"JUPYTERHUB_API_TOKEN": "user-token"})
+
+    secret = launcher.core.create_namespaced_secret.call_args.args[1]
+    assert name == JOB_NAME
+    assert secret["stringData"] == {"JUPYTERHUB_API_TOKEN": "user-token"}
+    owner = launcher.core.patch_namespaced_secret.call_args.args[2]["metadata"]["ownerReferences"][0]
+    assert (owner["kind"], owner["name"], owner["uid"]) == ("Job", JOB_NAME, "uid-1")
+
+
+def test_submit_creates_local_credentials_secret(launcher):
+    launcher.batch.create_namespaced_job.return_value = NS(metadata=NS(uid="uid-1"))
+    credentials = {"LOCAL_DASK_USERNAME": "local-user", "LOCAL_DASK_PASSWORD": "local-password"}
+    launcher.submit(JOB_ID, "mockup", "image:tag", {}, credentials)
+    assert launcher.core.create_namespaced_secret.call_args.args[1]["stringData"] == credentials
+
+
+def test_submit_deletes_the_secret_when_the_job_creation_fails(launcher):
+    """No secret is left when the Job cannot be created."""
+    launcher.batch.create_namespaced_job.side_effect = ApiException(status=403)
+
+    with pytest.raises(ApiException):
+        launcher.submit(JOB_ID, "mockup", "image:tag", {}, {"JUPYTERHUB_API_TOKEN": "user-token"})
+
+    launcher.core.delete_namespaced_secret.assert_called_once_with(JOB_NAME, "processing")
+
+
+def make_pod(phase: str, terminated=None, waiting=None):
+    """Return a pod with the runner container state."""
+    state = NS(terminated=terminated, waiting=waiting)
+    return NS(
+        metadata=NS(name="pod-1", creation_timestamp=datetime(2026, 1, 1)),
+        status=NS(phase=phase, container_statuses=[NS(name="eopf-runner", state=state)]),
+    )
+
+
+def make_job(succeeded=None, failed_reason=None):
+    """Return a Job status."""
+    conditions = [NS(type="Failed", status="True", reason=failed_reason, message="")] if failed_reason else []
+    return NS(status=NS(succeeded=succeeded, conditions=conditions))
+
+
+def test_wait_returns_when_the_job_succeeds_and_relays_the_logs(launcher):
+    """wait() relays the pod logs and returns on success."""
+    launcher.batch.read_namespaced_job_status.side_effect = [make_job(), make_job(succeeded=1)]
+    launcher.core.list_namespaced_pod.return_value = NS(items=[make_pod("Running")])
+
+    launcher.wait(JOB_NAME, JOB_ID)
+
+    launcher._relay_logs.assert_called_once_with("pod-1", JOB_ID)  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize(
+    "job, pod, expected",
+    [
+        (
+            make_job(failed_reason="BackoffLimitExceeded"),
+            make_pod("Failed", terminated=NS(reason="OOMKilled", exit_code=137)),
+            "ran out of memory",
+        ),
+        (make_job(), make_pod("Pending", waiting=NS(reason="ImagePullBackOff", message="401")), "cannot start"),
+        (ApiException(status=404), None, "was deleted"),
+    ],
+)
+def test_wait_raises_an_explicit_error(launcher, job, pod, expected):
+    """wait() explains the Job failures."""
+    launcher.batch.read_namespaced_job_status.side_effect = [job]
+    launcher.core.list_namespaced_pod.return_value = NS(items=[pod] if pod else [])
+
+    with pytest.raises(ProcessingJobError, match=expected):
+        launcher.wait(JOB_NAME, JOB_ID)
+
+
+@pytest.mark.parametrize("image, status", [("image:tag", JobStatus.successful), (None, JobStatus.failed)])
+def test_manage_processing_job_runs_the_job_with_the_dask_cluster_image(mocker, image, status):
+    """The Job uses the image of the Dask cluster workers."""
+
+    @contextmanager
+    def fake_span(*_args, **_kwargs):
+        """Do not record spans."""
+        yield mocker.Mock()
+
+    mocker.patch("rs_dpr_service.processors.generic_processor.start_span", side_effect=fake_span)
+    launcher = mocker.patch("rs_dpr_service.processors.generic_processor.ProcessingJobLauncher").return_value
+    launcher.submit.return_value = JOB_NAME
+    processor = GenericProcessor(db_process_manager=mocker.Mock(), cluster_info=get_cluster_info())
+    log_job_execution = mocker.patch.object(processor.job_logger, "log_job_execution")
+    mocker.patch.object(
+        processor.cluster_handler,
+        "resolve_cluster",
+        return_value=NS(name="processing.abc", options={"image": image}),
+    )
+
+    processor.manage_processing_job(DATA)
+
+    assert log_job_execution.call_args.args[0] == status
+    if image:
+        args = launcher.submit.call_args.args
+        assert args[2] == "image:tag"
+        assert args[4] == {"JUPYTERHUB_API_TOKEN": "token"}
+        launcher.wait.assert_called_once_with(JOB_NAME, processor.job_logger.job_id)
+    else:
+        launcher.submit.assert_not_called()
+
+
+def test_manage_processing_job_supplies_local_credentials(mocker, monkeypatch):
+    @contextmanager
+    def fake_span(*_args, **_kwargs):
+        yield mocker.Mock()
+
+    monkeypatch.setattr("rs_dpr_service.processors.generic_processor.LOCAL_MODE", True)
+    monkeypatch.setenv("LOCAL_DASK_USERNAME", "local-user")
+    monkeypatch.setenv("LOCAL_DASK_PASSWORD", "local-password")
+    monkeypatch.setenv("DASK_GATEWAY_EOPF_MOCKUP_ADDRESS", "http://gateway")
+    mocker.patch("rs_dpr_service.processors.generic_processor.start_span", side_effect=fake_span)
+    launcher = mocker.patch("rs_dpr_service.processors.generic_processor.ProcessingJobLauncher").return_value
+    processor = GenericProcessor(db_process_manager=mocker.Mock(), cluster_info=get_cluster_info())
+    mocker.patch.object(processor.job_logger, "log_job_execution")
+    mocker.patch.object(
+        processor.cluster_handler,
+        "resolve_cluster",
+        return_value=NS(name="local.cluster", options={"image": "image"}),
+    )
+    processor.manage_processing_job(DATA)
+    assert launcher.submit.call_args.args[4] == {
+        "LOCAL_DASK_USERNAME": "local-user",
+        "LOCAL_DASK_PASSWORD": "local-password",
+    }

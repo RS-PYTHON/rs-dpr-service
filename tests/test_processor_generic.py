@@ -29,6 +29,12 @@ from rs_dpr_service.processors.generic_processor import GenericProcessor
 from .conftest import get_cluster_info
 
 
+@pytest.fixture(autouse=True)
+def submit_as_dask_task(monkeypatch):
+    """These tests cover the Dask task submission. The Kubernetes Job is tested in test_processing_job.py."""
+    monkeypatch.setenv("DPR_PROCESSING_IN_KUBERNETES_JOB", "false")
+
+
 def test_execute_runs_internal_orchestration_with_dask_future(mocker):
     """Test execute() on the nominal path with a mocked Dask future."""
 
