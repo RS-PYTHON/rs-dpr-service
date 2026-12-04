@@ -263,6 +263,18 @@ wheels = [
 ]
 
 [[package]]
+name = "blockbuster"
+version = "1.5.29"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "forbiddenfruit", marker = "implementation_name == 'cpython'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/38/f8/4ce64776d7e9e5a4ba17055a665e2dc602fd4edf36b847d4ed30820a4be9/blockbuster-1.5.29.tar.gz", hash = "sha256:0fd507a4a115eb93eddf580d7a0c29f0a8ef2d447ded7f853d0cf9ab1cf9787d", size = 100653, upload-time = "2026-10-09T10:13:34.079Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/38/e4/f01196a971c8e137fd8b2d6f8eb4223955d2e749dde0d5ea0044ccc75af7/blockbuster-1.5.29-py3-none-any.whl", hash = "sha256:b32b9fdb9d2c535e7d7920bce8561e2877ce604a609ac677eb174b2ab59f67bc", size = 13647, upload-time = "2026-10-09T10:13:32.613Z" },
+]
+
+[[package]]
 name = "blosc2"
 version = "4.15.0"
 source = { registry = "https://pypi.org/simple" }
@@ -792,6 +804,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/26/00/35d85dcce6c57fdc871f3867d465d780f302a175ea360f62533f12b27e2b/flask-3.1.3.tar.gz", hash = "sha256:0ef0e52b8a9cd932855379197dd8f94047b359ca0a78695144304cb45f87c9eb", size = 759004, upload-time = "2026-02-19T05:00:57.678Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/7f/9c/34f6962f9b9e9c71f6e5ed806e0d0ff03c9d1b0b2340088a0cf4bce09b18/flask-3.1.3-py3-none-any.whl", hash = "sha256:f4bcbefc124291925f1a26446da31a5178f9483862233b23c0c96a20701f670c", size = 103424, upload-time = "2026-02-19T05:00:56.027Z" },
+]
+
+[[package]]
+name = "forbiddenfruit"
+version = "0.1.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d6/bf/b946c2a96f5bb6a0edac226d0fc5392cbff5cda5e2c3f4a813fd5dad0b0c/forbiddenfruit-0.1.5.tar.gz", hash = "sha256:786de92f86b9bcb028286ac96911740f6bf2bbe8f4604c8a3ee1ad6b362d4df9", size = 25483, upload-time = "2026-11-25T22:37:27.01Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/80/f7/741e4f38224cb2b447c61e6b477e7129d3a6ea13659fddeb821f147cf7d5/forbiddenfruit-0.1.5-py3-none-any.whl", hash = "sha256:73719ed4fcd44e461a1244b50e8b29c1de5ef873751c78243c8cb693e7c37fcb", size = 22617, upload-time = "2026-11-25T22:37:25.937Z" },
 ]
 
 [[package]]
@@ -2520,6 +2541,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "blockbuster" },
     { name = "defusedxml" },
     { name = "eopf" },
     { name = "eopf-safe" },
@@ -2562,6 +2584,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "blockbuster", specifier = ">=1.5.29,<1.6" },
     { name = "defusedxml", specifier = ">=0.7.1,<0.8" },
     { name = "eopf", git = "https://gitlab.eopf.copernicus.eu/cpm/eopf-cpm.git?rev=3.1.0rc4" },
     { name = "eopf-safe", specifier = "==1.0.0rc1" },

@@ -34,6 +34,9 @@ the [rs-client-libraries](https://github.com/RS-PYTHON/rs-client-libraries).
     uv run pytest -m unit
     ```
 
+    [BlockBuster](https://github.com/cbornet/blockbuster) is enabled automatically during each test to detect
+    supported blocking calls on asyncio event loops.
+
     The service must use the same Python and Dask versions as the Dask clusters of the processors, see
     [Dask images](https://github.com/RS-PYTHON/rs-workflow-env/blob/develop/docs/dask_images.md).
 
