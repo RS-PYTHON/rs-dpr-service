@@ -68,6 +68,7 @@ from rs_dpr_service.utils.middlewares import (
     HandleExceptionsMiddleware,
     HealthMiddleware,
 )
+from rs_dpr_service.utils.runtime_blockbuster import init_blockbuster
 from rs_dpr_service.utils.settings import CANCEL_JOB
 
 # flake8: noqa: F401
@@ -242,6 +243,7 @@ def init_db(pause: int = 3, timeout: int | None = None) -> PostgreSQLManager:
 @asynccontextmanager
 async def app_lifespan(fastapi_app: FastAPI):
     """Lifespann app to be implemented with start up / stop logic"""
+    init_blockbuster()
     logger.info("Starting up the application...")
     # Create jobs table
     process_manager = init_db()
