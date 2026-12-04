@@ -39,5 +39,13 @@ def init_blockbuster() -> None:
 
     from blockbuster import BlockBuster  # pylint: disable=import-outside-toplevel
 
-    BlockBuster().activate()
-    logger.warning("BlockBuster is activated: blocking calls in the event loops will raise a BlockingError")
+    checker = BlockBuster()
+    # Python logging writes synchronously to stdout/stderr. It is also used by the dependencies, e.g. pygeoapi.
+    checker.functions["io.BufferedWriter.write"].can_block_in("logging/__init__.py", "flush")
+
+    # The distributed Client checks the versions in its own event loop thread. Python gets the processor name
+    # (platform.uname().processor) once per process with a subprocess: 'uname -p'.
+    for function in checker.functions.values():
+        function.can_block_in("platform.py", "from_subprocess")
+    checker.activate()
+    logger.warning("BlockBuster is activated: blocking calls in the event loops will be reported as errors")
