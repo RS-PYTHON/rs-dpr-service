@@ -37,6 +37,7 @@ from kubernetes.client.exceptions import ApiException
 
 from rs_dpr_service.dask.call_dask import ClusterInfo
 from rs_dpr_service.utils.logging import Logging
+from rs_dpr_service.utils.settings import LOCAL_MODE
 
 logger = Logging.default(__name__)
 
@@ -132,7 +133,7 @@ def build_runner_env(
         env = {
             "JOB_ID": job_id,
             "PROCESSOR_NAME": processor_name,
-            "RSPY_LOCAL_MODE": "false",
+            "RSPY_LOCAL_MODE": "true" if LOCAL_MODE else "false",
             "S3_CONFIG_DIR": data["s3_config_dir"],
             "PAYLOAD_SUBPATH": data["payload_subpath"],
             "S3_REPORT_DIR": data["s3_report_dir"],
@@ -242,7 +243,14 @@ class ProcessingJobLauncher:
         self.batch = batch_api or client.BatchV1Api()
         self.core = core_api or client.CoreV1Api()
 
-    def submit(self, job_id: str, processor_name: str, image: str, env: dict[str, str], jupyter_token: str) -> str:
+    def submit(
+        self,
+        job_id: str,
+        processor_name: str,
+        image: str,
+        env: dict[str, str],
+        credentials: dict[str, str],
+    ) -> str:
         """
         Create the Job and its secret. Return the Job name.
 
@@ -264,7 +272,7 @@ class ProcessingJobLauncher:
             "kind": "Secret",
             "type": "Opaque",
             "metadata": {"name": name, "namespace": namespace, "labels": manifest["metadata"]["labels"]},
-            "stringData": {"JUPYTERHUB_API_TOKEN": jupyter_token},
+            "stringData": credentials,
         }
         # Create the secret first, else the pod could start without it
         self.core.create_namespaced_secret(namespace, secret)

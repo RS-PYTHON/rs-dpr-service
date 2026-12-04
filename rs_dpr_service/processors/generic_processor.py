@@ -171,7 +171,7 @@ class GenericProcessor(BaseProcessor):
             experimental_config = ExperimentalConfig(**data.get("experimental_config", {}))
 
             # Nominal cluster case: run the EOPF driver in a dedicated Kubernetes Job
-            if self.runs_in_kubernetes_job(experimental_config):
+            if self.runs_in_kubernetes_job():
                 self.job_logger.log_job_execution(JobStatus.running, 0, "Submitting the processing Kubernetes Job")
                 try:
                     await asyncio.to_thread(self.manage_processing_job, data)
@@ -238,16 +238,15 @@ class GenericProcessor(BaseProcessor):
         return self.job_logger.get_execute_result()
 
     @classmethod
-    def runs_in_kubernetes_job(cls, experimental_config: ExperimentalConfig) -> bool:
+    def runs_in_kubernetes_job(cls) -> bool:
         """
         Return True to run the EOPF driver in a Kubernetes Job, False to submit it as a Dask task.
 
-        The Job is the default in cluster mode. The Dask task is kept for the local mode, which has
-        no Kubernetes, and can be restored on cluster with DPR_PROCESSING_IN_KUBERNETES_JOB=false.
+        The Dask task can be restored with DPR_PROCESSING_IN_KUBERNETES_JOB=false.
         """
-        if not cls.supports_kubernetes_job or experimental_config.local_cluster.enabled:
+        if not cls.supports_kubernetes_job:
             return False
-        return env_bool("DPR_PROCESSING_IN_KUBERNETES_JOB", default=not LOCAL_MODE)
+        return env_bool("DPR_PROCESSING_IN_KUBERNETES_JOB", default=True)
 
     def manage_processing_job(self, data: dict):
         """Run the processing in a Kubernetes Job and wait for its end."""
@@ -276,12 +275,20 @@ class GenericProcessor(BaseProcessor):
                     trace_carrier=carrier,
                 )
                 launcher = ProcessingJobLauncher()
+                credentials = (
+                    {
+                        "LOCAL_DASK_USERNAME": os.environ["LOCAL_DASK_USERNAME"],
+                        "LOCAL_DASK_PASSWORD": os.environ["LOCAL_DASK_PASSWORD"],
+                    }
+                    if LOCAL_MODE
+                    else {"JUPYTERHUB_API_TOKEN": self.cluster_handler.cluster_info.jupyter_token}
+                )
                 name = launcher.submit(
                     job_id,
                     processor_name,
                     image,
                     env,
-                    self.cluster_handler.cluster_info.jupyter_token,
+                    credentials,
                 )
                 self.job_logger.log_job_execution(JobStatus.running, 50, f"Kubernetes Job {name!r} running")
                 launcher.wait(name, job_id)

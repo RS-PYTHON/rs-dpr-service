@@ -72,7 +72,7 @@ from rs_dpr_service.utils.middlewares import (
     HandleExceptionsMiddleware,
     HealthMiddleware,
 )
-from rs_dpr_service.utils.settings import CANCEL_JOB, ExperimentalConfig
+from rs_dpr_service.utils.settings import CANCEL_JOB
 
 # flake8: noqa: F401
 # DON'T REMOVE (needed for SQLAlchemy)
@@ -549,7 +549,7 @@ async def delete_job_endpoint(request: Request, job_id=Annotated[str, Path(..., 
         cancel_event.set()
 
     # Delete the processing Job: its pod receives SIGTERM and the runner stops EOPF
-    if GenericProcessor.runs_in_kubernetes_job(ExperimentalConfig()):
+    if GenericProcessor.runs_in_kubernetes_job():
         try:
             await asyncio.to_thread(ProcessingJobLauncher().delete, job_id)
         except Exception:  # pylint: disable=broad-exception-caught
