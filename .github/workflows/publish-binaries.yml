@@ -133,6 +133,13 @@ jobs:
       - name: Copy Dockerfile requirements
         # git_debug_image.sh is only used by the Dockerfile when DEBUG_MODE=true
         run: cp -t ./build_context_path ./.github/scripts/layer-cleanup.sh ./.github/scripts/restore-apt.sh ./.github/scripts/git_debug_image.sh
+      - uses: RS-PYTHON/actions/.github/actions/setup-uv@develop
+        with:
+          python-version: ${{ matrix.python_version }}
+      - name: Export the debug dependencies (blockbuster) from uv.lock
+        # Pinned versions and hashes of the 'debug' dependency group, i.e. blockbuster and its dependency forbiddenfruit.
+        # Only used by the Dockerfile when DEBUG_MODE=true, to install blockbuster in the debug image.
+        run: uv export --frozen --only-group debug --no-emit-project --no-header -o ./build_context_path/requirements-debug.txt
 
       - run: ls ./build_context_path
       - id: publish-docker

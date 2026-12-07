@@ -2543,6 +2543,9 @@ dependencies = [
 ]
 
 [package.dev-dependencies]
+debug = [
+    { name = "blockbuster" },
+]
 dev = [
     { name = "blockbuster" },
     { name = "defusedxml" },
@@ -2586,6 +2589,7 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
+debug = [{ name = "blockbuster", specifier = ">=1.5.29,<1.6" }]
 dev = [
     { name = "blockbuster", specifier = ">=1.5.29,<1.6" },
     { name = "defusedxml", specifier = ">=0.7.1,<0.8" },
