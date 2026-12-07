@@ -106,6 +106,23 @@ The payload files follow the format of EOPF CPM v3. Before triggering the proces
 - exports the S3 credentials of the input products (`storage_options` of their `reader_params`) as environment
   variables for the processor: `S3_KEY`, `S3_SECRET`, `S3_URL`, `S3_REGION`, and `S3_SECRETS_JSON_BASE64` that
   defines the `s3input` alias. All the input products must use the same credentials,
+- checks that the processor can access its products, so that an access problem stops the job before the processing
+  instead of after it. The checks run on the Dask worker, where the processor runs: they see the disks mounted on the
+  worker and the files of its image (e.g. `/opt/dask-l0/s3_adf_l0cfg.json` of the L0 processors). The environment
+  variables of the paths are expanded and all the problems found are reported together:
+    - on S3, with the credentials and the endpoint given to the processor in the payload (`storage_options` of each
+      product, else the S3 credentials of the worker). For each input and ADF, the worker reads the metadata of the
+      first object of its folder, else of the object of its path: the job fails if the bucket doesn't exist, if
+      there is no object, or if it can't be read. If the objects can't be listed, the processor can only read a
+      file or a Zarr product: the worker reads the object of the path, else the metadata of the Zarr product
+      (`zarr.json`, `.zgroup` or `.zmetadata`). For each output and for the `temporary__folder`, it starts a
+      multipart upload of `<path>/.rspy-write-check`, which needs the same permission as writing an object, then
+      aborts it: no object is written. If it can't be aborted, only a warning is logged,
+    - on the disks: the inputs and ADFs must exist and be readable (and their content listable, for a folder). The
+      outputs, the `temporary__folder`, the `temporary__folder_local` and the `temporary_path` of the steps must be
+      writable: the path itself if it is an existing folder, else its closest existing parent folder, where the
+      processor creates it,
+    - the other paths, such as the URLs with secrets of the DEM, are not checked,
 - validates the payload file with the EOPF `validate-payload` command (`preflight` level), if the EOPF version is
   3.1.0rc1 or later. An invalid payload stops the job before the processing starts.
 
