@@ -32,7 +32,8 @@ updates:
     schedule:
       interval: "daily"
 
-  # Dependencies of pyproject.toml, locked in uv.lock: one pull request per update
+  # Dependencies of pyproject.toml, locked in uv.lock: one pull request per update,
+  # except for the groups below
   - package-ecosystem: "uv"
     directory: "/"
     registries:
@@ -46,3 +47,9 @@ updates:
       - dependency-name: "distributed"
       # Same EOPF version as the processors, see rs-workflow-env
       - dependency-name: "eopf"
+    groups:
+      # The OpenTelemetry packages are released together, with matching versions (e.g. opentelemetry-exporter-otlp
+      # 1.45.3 and opentelemetry-distro 0.66b3): update them in a single pull request
+      opentelemetry:
+        patterns:
+          - "opentelemetry-*"

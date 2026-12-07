@@ -190,6 +190,7 @@ _UPLOADED_FILES = (
     "safe_to_zarr.py",
     "dask/__init__.py",
     "dask/call_dask.py",
+    "dask/storage_access_check.py",
     "utils/__init__.py",
     "utils/init_opentelemetry.py",
     "utils/logging.py",
