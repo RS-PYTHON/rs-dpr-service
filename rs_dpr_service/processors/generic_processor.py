@@ -44,7 +44,7 @@ from rs_dpr_service.processing_job import (
 from rs_dpr_service.utils.init_opentelemetry import record_error, start_span
 from rs_dpr_service.utils.job_logger import JobLogger
 from rs_dpr_service.utils.logging import Logging
-from rs_dpr_service.utils.settings import LOCAL_MODE, ExperimentalConfig, env_bool
+from rs_dpr_service.utils.settings import LOCAL_MODE, env_bool
 
 logger = Logging.default(__name__)
 
@@ -84,19 +84,15 @@ class GenericProcessor(BaseProcessor):
             # Extract span infos to send to Dask
             span_context = trace.get_current_span().get_span_context()
 
-            dpr_processor = call_dask.ProcessorCaller(
+            tasktable_caller = call_dask.TaskTableCaller(
                 caller_env=dict(os.environ),
                 span_context=span_context,
-                dask_gateway_address=self.cluster_handler.dask_gateway_address,
-                cluster_info=self.cluster_handler.cluster_info,
-                processor_name=self.get_processor_name(),
                 job_id=self.job_logger.job_id,
-                data={},  # not used for the tasktables
             )
 
             # Run processor in the dask client
             task_table_task = dask_client.submit(
-                dpr_processor.get_tasktable,
+                tasktable_caller.get_tasktable,
                 module_name=self.tasktable_module,
                 class_name=self.tasktable_class,
                 pure=False,  # disable cache
@@ -168,8 +164,6 @@ class GenericProcessor(BaseProcessor):
         logger.debug(f"Starting main loop for {debug_data}")
 
         try:
-            experimental_config = ExperimentalConfig(**data.get("experimental_config", {}))
-
             # Nominal cluster case: run the EOPF driver in a dedicated Kubernetes Job
             if self.runs_in_kubernetes_job():
                 self.job_logger.log_job_execution(JobStatus.running, 0, "Submitting the processing Kubernetes Job")
@@ -184,19 +178,11 @@ class GenericProcessor(BaseProcessor):
                     )
                 return self.job_logger.get_execute_result()
 
-            # For testing: run the eopf-cpm scheduler on local.
-            # It will then init a dask LocalCluster instance itself.
-            if LOCAL_MODE and experimental_config.local_cluster.enabled:
-                dask_client = None
-
-            # Nominal case: run the eopf-cpm scheduler on a dedicated cluster pod, not locally.
-            # This call is blocking (connection to the dask gateway, cluster scaling, ...) so run it
-            # in a thread, else the event loop is frozen (e.g. the SSE log streams and health checks).
-            else:
-                dask_client = await asyncio.to_thread(
-                    self.cluster_handler.setup_dask_connection,
-                    self.job_logger.job_id,
-                )
+            # Conversion keeps its Dask task path; connect outside the event loop.
+            dask_client = await asyncio.to_thread(
+                self.cluster_handler.setup_dask_connection,
+                self.job_logger.job_id,
+            )
         except KeyError as ke:
             return self.job_logger.log_job_execution(
                 JobStatus.failed,
@@ -239,14 +225,8 @@ class GenericProcessor(BaseProcessor):
 
     @classmethod
     def runs_in_kubernetes_job(cls) -> bool:
-        """
-        Return True to run the EOPF driver in a Kubernetes Job, False to submit it as a Dask task.
-
-        The Dask task can be restored with DPR_PROCESSING_IN_KUBERNETES_JOB=false.
-        """
-        if not cls.supports_kubernetes_job:
-            return False
-        return env_bool("DPR_PROCESSING_IN_KUBERNETES_JOB", default=True)
+        """Use Jobs for EOPF and Dask tasks for conversion."""
+        return cls.supports_kubernetes_job
 
     def manage_processing_job(self, data: dict):
         """Run the processing in a Kubernetes Job and wait for its end."""
@@ -303,69 +283,9 @@ class GenericProcessor(BaseProcessor):
         # The runner returns no result for now, as the Dask task did
         self.job_logger.log_job_execution(JobStatus.successful, 100, str({}))
 
-    def manage_dask_tasks(self, dask_client: Client | None, data: dict):
-        """
-        Manages Dask tasks where the dpr processor is started.
-        """
-        if dask_client:
-            logger.info(f"Processing tasks monitoring started with dask client {dask_client}")
-        res = None
-
-        self.job_logger.log_job_execution(
-            JobStatus.running,
-            50,
-            "In progress",
-        )
-        processor_name = self.get_processor_name()
-        with start_span(__name__, f"dpr_manage_dask_tasks_{processor_name}") as span:
-            try:
-                # Build the processor caller with span context
-                dpr_processor = call_dask.ProcessorCaller(
-                    caller_env=dict(os.environ),
-                    span_context=span.get_span_context(),
-                    dask_gateway_address=self.cluster_handler.dask_gateway_address,
-                    cluster_info=self.cluster_handler.cluster_info,
-                    processor_name=processor_name,
-                    job_id=self.job_logger.job_id,
-                    data=data,
-                )
-
-                # Nominal usecase: run processor in the dask client
-                if dask_client:
-                    dpr_task = dask_client.submit(
-                        dpr_processor.run_processor,
-                        pure=False,  # disable cache
-                    )
-
-                # Specific case for local debugging
-                else:
-                    dpr_task = None
-                    res = dpr_processor.run_processor()
-
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                if not dask_client:
-                    logger.exception(traceback.format_exc())
-                    raise
-                self._handle_error(span, e, f"Submitting task to dask cluster failed: {traceback.format_exc()}")
-                return
-
-            try:
-                if dpr_task:
-                    res = dpr_task.result()  # This will raise the exception from the task if it failed
-                    logger.info("%s Task streaming completed", dpr_task.key)
-
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                error_msg = f"Processing task failed: {traceback.format_exc()}"
-                if diagnostic := explain_task_failure(dask_client, e):
-                    error_msg += f"\n{diagnostic}"
-                self._handle_error(span, e, error_msg)
-                return
-
-        # Update status and insert the result of the dask task in the jobs table
-        self.job_logger.log_job_execution(JobStatus.successful, 100, str(res))
-
-        # Update the subscribers for token refreshment
-        logger.info("Tasks monitoring finished")
+    def manage_dask_tasks(self, dask_client: Client, data: dict):
+        """Submit non-EOPF tasks in processors overriding this method."""
+        raise RuntimeError("This processor uses the EOPF Kubernetes Job runner")
 
     def _handle_error(self, span: Span, e: Exception, error_msg: str):
         record_error(span, e)

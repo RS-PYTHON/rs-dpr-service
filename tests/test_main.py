@@ -560,12 +560,8 @@ def test_get_jobs_endpoint_returns_404_on_error(client, mocker):
     assert response.json()["detail"] == "get_jobs failed"
 
 
-def test_delete_job_endpoint_success(client, mocker, monkeypatch):
+def test_delete_job_endpoint_success(client, mocker):
     """Test the delete job endpoint when the job exists."""
-    cancel_event = mocker.Mock()
-    cancel_event.client = True
-    mocker.patch("rs_dpr_service.main.distributed.Event", return_value=cancel_event)
-    monkeypatch.setenv("DPR_PROCESSING_IN_KUBERNETES_JOB", "true")
     launcher = mocker.patch("rs_dpr_service.main.ProcessingJobLauncher")
     process_manager = mocker.Mock()
     client.app.state.process_manager = process_manager
@@ -581,16 +577,13 @@ def test_delete_job_endpoint_success(client, mocker, monkeypatch):
     )
     assert response.status_code == 200
     assert response.json() == expected_job
-    cancel_event.set.assert_called_once()
     launcher.return_value.delete.assert_called_once_with("job-1")
     process_manager.delete_job.assert_called_once_with("job-1")
 
 
 def test_delete_job_endpoint_returns_404_for_unknown_job(client, mocker):
     """Test the delete job endpoint when the job does not exist."""
-    cancel_event = mocker.Mock()
-    cancel_event.client = False
-    mocker.patch("rs_dpr_service.main.distributed.Event", return_value=cancel_event)
+    launcher = mocker.patch("rs_dpr_service.main.ProcessingJobLauncher")
     process_manager = mocker.Mock()
     client.app.state.process_manager = process_manager
     process_manager.get_job.side_effect = main_module.JobNotFoundError
@@ -599,7 +592,7 @@ def test_delete_job_endpoint_returns_404_for_unknown_job(client, mocker):
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Job with ID unknown-job not found"
-    cancel_event.set.assert_not_called()
+    launcher.return_value.delete.assert_called_once_with("unknown-job")
 
 
 def test_variable_processors(client, mocker, monkeypatch):

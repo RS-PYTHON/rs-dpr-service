@@ -63,7 +63,7 @@ def test_build_job_manifest_sets_the_processing_fields_and_keeps_the_template():
         image="ghcr.io/rs-python/dask/l0/k8s:tag",
         env=env,
         namespace="processing",
-        s3_secret_name="rs-dpr-service-obs",
+        s3_secret_name="rs-dpr-service-obs",  # nosec B105: not a secret
     )
 
     container = runner_container(manifest)
@@ -120,11 +120,12 @@ def test_local_runner_env_uses_local_auth_without_exposing_credentials(monkeypat
 
 
 def test_local_mode_uses_kubernetes_jobs_by_default(monkeypatch):
+    """Use Jobs in both modes, regardless of the retired switch."""
     monkeypatch.delenv("DPR_PROCESSING_IN_KUBERNETES_JOB", raising=False)
     monkeypatch.setattr("rs_dpr_service.processors.generic_processor.LOCAL_MODE", True)
     assert GenericProcessor.runs_in_kubernetes_job()
     monkeypatch.setenv("DPR_PROCESSING_IN_KUBERNETES_JOB", "false")
-    assert not GenericProcessor.runs_in_kubernetes_job()
+    assert GenericProcessor.runs_in_kubernetes_job()
 
 
 @pytest.fixture(name="launcher")
@@ -140,7 +141,13 @@ def test_submit_creates_the_token_secret_owned_by_the_job(launcher):
     """The JupyterHub token is in a secret deleted with the Job."""
     launcher.batch.create_namespaced_job.return_value = NS(metadata=NS(uid="uid-1"))
 
-    name = launcher.submit(JOB_ID, "mockup", "image:tag", {"JOB_ID": JOB_ID}, {"JUPYTERHUB_API_TOKEN": "user-token"})
+    name = launcher.submit(
+        JOB_ID,
+        "mockup",
+        "image:tag",
+        {"JOB_ID": JOB_ID},
+        {"JUPYTERHUB_API_TOKEN": "user-token"},  # nosec B105: test-only fake token
+    )
 
     secret = launcher.core.create_namespaced_secret.call_args.args[1]
     assert name == JOB_NAME
@@ -150,8 +157,12 @@ def test_submit_creates_the_token_secret_owned_by_the_job(launcher):
 
 
 def test_submit_creates_local_credentials_secret(launcher):
+    """Store basic-auth credentials in the Job Secret."""
     launcher.batch.create_namespaced_job.return_value = NS(metadata=NS(uid="uid-1"))
-    credentials = {"LOCAL_DASK_USERNAME": "local-user", "LOCAL_DASK_PASSWORD": "local-password"}
+    credentials = {
+        "LOCAL_DASK_USERNAME": "local-user",
+        "LOCAL_DASK_PASSWORD": "local-password",  # nosec B105: test-only fake password
+    }
     launcher.submit(JOB_ID, "mockup", "image:tag", {}, credentials)
     assert launcher.core.create_namespaced_secret.call_args.args[1]["stringData"] == credentials
 
@@ -161,7 +172,13 @@ def test_submit_deletes_the_secret_when_the_job_creation_fails(launcher):
     launcher.batch.create_namespaced_job.side_effect = ApiException(status=403)
 
     with pytest.raises(ApiException):
-        launcher.submit(JOB_ID, "mockup", "image:tag", {}, {"JUPYTERHUB_API_TOKEN": "user-token"})
+        launcher.submit(
+            JOB_ID,
+            "mockup",
+            "image:tag",
+            {},
+            {"JUPYTERHUB_API_TOKEN": "user-token"},  # nosec B105: test-only fake token
+        )
 
     launcher.core.delete_namespaced_secret.assert_called_once_with(JOB_NAME, "processing")
 
@@ -238,15 +255,18 @@ def test_manage_processing_job_runs_the_job_with_the_dask_cluster_image(mocker, 
     if image:
         args = launcher.submit.call_args.args
         assert args[2] == "image:tag"
-        assert args[4] == {"JUPYTERHUB_API_TOKEN": "token"}
+        assert args[4] == {"JUPYTERHUB_API_TOKEN": "token"}  # nosec B105: test-only fake token
         launcher.wait.assert_called_once_with(JOB_NAME, processor.job_logger.job_id)
     else:
         launcher.submit.assert_not_called()
 
 
 def test_manage_processing_job_supplies_local_credentials(mocker, monkeypatch):
+    """Supply local credentials to the launcher."""
+
     @contextmanager
     def fake_span(*_args, **_kwargs):
+        """Skip tracing for this test."""
         yield mocker.Mock()
 
     monkeypatch.setattr("rs_dpr_service.processors.generic_processor.LOCAL_MODE", True)
@@ -265,5 +285,5 @@ def test_manage_processing_job_supplies_local_credentials(mocker, monkeypatch):
     processor.manage_processing_job(DATA)
     assert launcher.submit.call_args.args[4] == {
         "LOCAL_DASK_USERNAME": "local-user",
-        "LOCAL_DASK_PASSWORD": "local-password",
+        "LOCAL_DASK_PASSWORD": "local-password",  # nosec B105: test-only fake password
     }

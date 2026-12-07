@@ -29,8 +29,7 @@ class ExperimentalConfig(BaseModel):
 
         If disabled (by default), we use the Dask Gateway cluster and workers that have been initialized by RSPY.
 
-        With Kubernetes Jobs, the LocalCluster runs inside the driver pod. On the legacy Dask-task path,
-        it runs inside a worker, or inside rs-dpr-service when local mode is enabled.
+        The LocalCluster runs inside the driver pod.
         """
 
         enabled: bool = False  # Use False to disable
@@ -98,11 +97,3 @@ LOCAL_MODE: bool = env_bool("RSPY_LOCAL_MODE", default=False)
 
 # Cluster mode is the opposite of local mode
 CLUSTER_MODE: bool = not LOCAL_MODE
-
-
-###############
-# Dask events #
-###############
-
-# Cancel a job id
-CANCEL_JOB = "cancel_{job_id}"

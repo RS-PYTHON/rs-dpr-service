@@ -25,7 +25,6 @@ from string import Template
 from time import sleep
 from typing import Annotated
 
-import distributed
 import yaml
 from fastapi import APIRouter, FastAPI, Path
 from opentelemetry.trace import StatusCode
@@ -72,7 +71,6 @@ from rs_dpr_service.utils.middlewares import (
     HandleExceptionsMiddleware,
     HealthMiddleware,
 )
-from rs_dpr_service.utils.settings import CANCEL_JOB
 
 # flake8: noqa: F401
 # DON'T REMOVE (needed for SQLAlchemy)
@@ -542,11 +540,6 @@ async def get_jobs_endpoint(request: Request):
 @router.delete("/dpr/jobs/{job_id}")
 async def delete_job_endpoint(request: Request, job_id=Annotated[str, Path(..., title="The ID of the job to delete")]):
     """Deletes a specific job from the database."""
-
-    # Send a dask distributed event for the cancellation of the job
-    cancel_event = distributed.Event(CANCEL_JOB.format(job_id=job_id))
-    if cancel_event.client:
-        cancel_event.set()
 
     # Delete the processing Job: its pod receives SIGTERM and the runner stops EOPF
     if GenericProcessor.runs_in_kubernetes_job():

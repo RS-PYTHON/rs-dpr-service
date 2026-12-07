@@ -49,6 +49,18 @@ from rs_dpr_service.utils.init_opentelemetry import (
     start_span,
 )
 from rs_dpr_service.utils.logging import EOPF_OUTPUT_LOG_ATTR
+from rs_dpr_service.utils.runtime import (
+    copy_environment,
+)
+from rs_dpr_service.utils.runtime import (
+    describe_exit_code as describe_subprocess_exit_code,
+)
+from rs_dpr_service.utils.runtime import (
+    format_bytes,
+    get_memory_limit,
+    ignore_eopf_warnings,
+    set_aws_env,
+)
 from rs_dpr_service.utils.settings import ExperimentalConfig
 
 logger = logging.getLogger(__name__)
@@ -57,81 +69,10 @@ logger.setLevel(logging.DEBUG)
 # Number of last subprocess output lines repeated in the error message when the subprocess fails
 LOG_TAIL_SIZE = 20
 
-# cgroup files with the memory limit of the container (cgroup v2, then v1)
-CGROUP_MEMORY_LIMIT_FILES = ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")
-
-# Above this value, a cgroup v1 memory limit means "no limit"
-_CGROUP_V1_NO_LIMIT = 2**60
-
-# Warnings hidden in the EOPF subprocesses (PYTHONWARNINGS syntax).
-# EOPF evaluates the formatter parameters of its mapping files, that contain regexes, with ast.literal_eval():
-# Python warns about their escape sequences (e.g. '\.') at each evaluation, thousands of times per product,
-# which floods the job logs.
-EOPF_IGNORED_WARNINGS = "ignore:invalid escape sequence:SyntaxWarning"
-
-
-def ignore_eopf_warnings(env: dict[str, str]) -> dict[str, str]:
-    """Add the EOPF_IGNORED_WARNINGS to the PYTHONWARNINGS of a subprocess environment, return the environment."""
-    env["PYTHONWARNINGS"] = ",".join(filter(None, (env.get("PYTHONWARNINGS"), EOPF_IGNORED_WARNINGS)))
-    return env
-
-
-def format_bytes(size: float) -> str:
-    """Return a human readable size, e.g. '8.0 GiB'"""
-    for unit in ("B", "KiB", "MiB", "GiB"):
-        if abs(size) < 1024:
-            return f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} TiB"
-
 
 def describe_exit_code(returncode: int) -> str:
-    """
-    Describe a subprocess exit code, with the probable cause when the subprocess was killed by a signal.
-
-    Args:
-        returncode: subprocess return code. Negative when killed by a signal (subprocess convention),
-            or 128 + the signal number when killed under a shell.
-    """
-    if returncode < 0:
-        signum = -returncode
-    elif 128 < returncode < 128 + signal.NSIG:
-        signum = returncode - 128
-    else:
-        return f"exit code {returncode}"
-
-    try:
-        name = signal.Signals(signum).name
-    except ValueError:
-        name = f"signal {signum}"
-    description = f"killed by {name} (exit code {returncode})"
-    if signum == signal.SIGKILL:
-        description += (
-            ": probably out of memory (killed by the Linux OOM killer when the driver pod exceeds its memory "
-            "limit), or forced termination"
-        )
-    elif signum == signal.SIGTERM:
-        description += ": terminated from outside, e.g. the driver pod was evicted or deleted"
-    elif signum == signal.SIGSEGV:
-        description += ": segmentation fault, crash in native code"
-    return description
-
-
-def get_memory_limit() -> int | None:
-    """Return the memory limit in bytes of the container from its cgroup, or None if no limit or unknown."""
-    for path in CGROUP_MEMORY_LIMIT_FILES:
-        try:
-            value = Path(path).read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if value == "max":
-            return None
-        try:
-            limit = int(value)
-        except ValueError:
-            continue
-        return limit if limit < _CGROUP_V1_NO_LIMIT else None
-    return None
+    """Describe an EOPF subprocess status in the driver pod."""
+    return describe_subprocess_exit_code(returncode, pod_name="driver")
 
 
 def log_driver_resources(job_id: str, directory: str):
@@ -297,13 +238,7 @@ class ProcessorCaller:
         ]
 
         # Copy our environment variables
-        for key in keys:
-            if value := self.caller_env.get(key):
-                os.environ[key] = value
-        # Copy all OpenTelemetry environment variables
-        for key, value in self.caller_env.items():
-            if key.startswith("OTEL_"):
-                os.environ[key] = value
+        copy_environment(self.caller_env, keys)
 
         # Debug gRPC Connectivity
         # https://opentelemetry.io/docs/zero-code/python/troubleshooting/#grpc-connectivity
@@ -319,18 +254,7 @@ class ProcessorCaller:
     def set_aws_env(self):
         """Init the AWS environment variables from the bucket credentials."""
 
-        os.environ["AWS_ACCESS_KEY_ID"] = os.environ["S3_ACCESSKEY"]
-        os.environ["AWS_SECRET_ACCESS_KEY"] = os.environ["S3_SECRETKEY"]
-        os.environ["AWS_ENDPOINT_URL_S3"] = os.environ["S3_ENDPOINT"]
-        os.environ["AWS_DEFAULT_REGION"] = os.environ["S3_REGION"]
-
-        os.environ["AWS_DEFAULT_OUTPUT"] = "json"
-
-        # EOPF uploads to S3 with obstore, which only allows https endpoints by default
-        if os.environ["S3_ENDPOINT"].startswith("http://"):
-            os.environ["AWS_ALLOW_HTTP"] = "true"
-        else:
-            os.environ.pop("AWS_ALLOW_HTTP", None)
+        set_aws_env()
 
     def hide_secrets(self, log: str) -> str:
         """The logs print secrets in clear e.g 'key': '<my-secret>'... so we hide them with a regex"""
@@ -343,6 +267,7 @@ class ProcessorCaller:
             "password",
         ):
             log = re.sub(rf"""(['"]{key}['"])\s*:\s*['"][^'"]*['"]""", r"\1: ***", log)
+        log = re.sub(r"""([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@'"]+@""", r"\1***@", log)
         return log
 
     def run_processor(self) -> dict:
