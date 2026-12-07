@@ -406,7 +406,7 @@
             "query": {
               "name": "LatestValCover",
               "parameters": {
-                "product_type": "GIP_TILPAR",
+                "product_type": "ADF_UTMTS",
                 "start_datetime": "{external_variable.reference_date}T00:00:00.000Z",
                 "end_datetime": "{external_variable.reference_date}T23:59:59.000Z",
                 "dTa": 0,
