@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""BlockBuster helpers used by the pytest unit tests."""
-
 """Detect blocking calls in the asyncio event loops of the running service (not in the unit tests)."""
 
 import functools
