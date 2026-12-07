@@ -47,5 +47,7 @@ def init_blockbuster() -> None:
     # (platform.uname().processor) once per process with a subprocess: 'uname -p'.
     for function in checker.functions.values():
         function.can_block_in("platform.py", "from_subprocess")
+        # Dask Gateway creates temporary TLS files on its own event loop thread.
+        function.can_block_in("dask_gateway/client.py", "get_connection_args")
     checker.activate()
     logger.warning("BlockBuster is activated: blocking calls in the event loops will be reported as errors")
