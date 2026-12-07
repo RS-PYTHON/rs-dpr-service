@@ -734,6 +734,26 @@ def test_processor_caller_init_validates_payload_with_recent_eopf(init_context, 
     )
 
 
+def test_processor_caller_init_checks_storage_access_before_validation(init_context, mocker):
+    """The storage access is checked from the worker with the customized payload, before the EOPF validation."""
+    ctx = init_context
+    ctx.eopf_module.__version__ = "3.1.0"
+    ctx.caller.payload_contents = {"io": {"adfs": [{"id": "adf", "path": "/missing/adf.json"}]}}
+    validate_payload_command = mocker.Mock()
+    triggers = types.ModuleType("eopf.cli.cli_triggering_triggers")
+    mocker.patch.object(triggers, "validate_payload_command", validate_payload_command, create=True)
+    mocker.patch.dict(
+        sys.modules,
+        {"eopf.cli": types.ModuleType("eopf.cli"), "eopf.cli.cli_triggering_triggers": triggers},
+    )
+
+    with pytest.raises(RuntimeError, match="adf: no file or folder found at '/missing/adf.json'"):
+        ctx.caller.init()
+
+    ctx.customize_payload.assert_called_once()
+    validate_payload_command.main.assert_not_called()
+
+
 @pytest.mark.parametrize("validation_fails", [False, True])
 def test_validation_preserves_dask_log_forwarding(init_context, mocker, validation_fails):
     """EOPF logging reconfiguration must not close or remove the worker's forwarding handler."""

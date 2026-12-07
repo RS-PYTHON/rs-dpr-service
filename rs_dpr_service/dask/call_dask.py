@@ -57,6 +57,7 @@ from opentelemetry.trace.span import Span, SpanContext
 from packaging.version import Version
 from pip._internal.operations import freeze
 
+from rs_dpr_service.dask.storage_access_check import check_storage_access
 from rs_dpr_service.utils import settings
 from rs_dpr_service.utils.init_opentelemetry import (
     init_traces,
@@ -274,6 +275,7 @@ _UPLOADED_FILES = (
     "safe_to_zarr.py",
     "dask/__init__.py",
     "dask/call_dask.py",
+    "dask/storage_access_check.py",
     "utils/__init__.py",
     "utils/init_opentelemetry.py",
     "utils/logging.py",
@@ -869,6 +871,13 @@ class ProcessorCaller:
 
         # Customize the payload file values
         self.customize_payload_file(payload_file)
+
+        # Check the storage access of the processor from this worker, where it runs
+        check_storage_access(
+            self.payload_contents,
+            self._collect_storage_options(self.payload_contents),
+            self.job_id,
+        )
 
         # Init the command that will be used to trigger the processor
         self.command = [
