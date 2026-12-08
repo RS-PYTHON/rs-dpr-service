@@ -21,7 +21,7 @@
     "units": [
         {
             "name": "S1L0Processor",
-            "module": "l0.s1.s1_l0_processbinor",
+            "module": "l0.s1.s1_l0_processor",
             "resources_min": {
                 "dask": {
                     "worker_cpu": 4,
