@@ -197,6 +197,12 @@ EOPF CPM v3 format: their `io` section is split into `input`, `adfs` and `output
 against the JSON schema [schemas/TaskTable.schema.json](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/schemas/TaskTable.schema.json),
 referenced by their `$schema` property.
 
+For `s1_l0`, set `pipeline: s1_l0_multi_step` to run CADU processing, APID filtering, and SAR, GPS and AIS
+processing as separate CPM units. The units pass intermediate products in memory; the SAR unit still handles
+all datatakes internally, without a list of datatake IDs in the task table. HKTM is passed through by the APID
+unit. Use the `S01GPSRAW`, `S01AISRAW` and `S01HKMRAW` output IDs in collection mappings for this pipeline.
+The existing `s1_l0_full` pipeline remains available.
+
 ## Deployment
 
 A Dask client must use the same Python and Dask versions as the Dask cluster it connects to. As the processors don't
