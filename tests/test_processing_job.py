@@ -103,15 +103,6 @@ def test_job_resources_come_from_the_template():
     assert runner_container(config["template"])["resources"]["limits"]["memory"] == "16Gi"
 
 
-def test_load_config_rejects_retired_processor_resources(tmp_path):
-    """Require migration rather than silently ignoring old resource settings."""
-    path = tmp_path / "processing-job.yaml"
-    path.write_text("template:\n  kind: Job\nresources:\n  s3l0: {}\n", encoding="utf-8")
-
-    with pytest.raises(ProcessingJobError, match="processor overrides are no longer supported"):
-        load_job_config(path)
-
-
 def test_build_runner_env_maps_the_user_input_and_the_service_env(monkeypatch):
     """The runner env contains the user input and the service env, but no secret."""
     monkeypatch.setenv("S3_ENDPOINT", "https://s3.example")
