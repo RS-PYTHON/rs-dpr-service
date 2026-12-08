@@ -363,7 +363,11 @@ class ProcessorCaller:
         # Customize the payload file values
         self.customize_payload_file(payload_file)
         storage_options = self._collect_storage_options(self.payload_contents)
-        check_storage_access(self.payload_contents, storage_options, self.job_id)
+        driver_payload = self.payload_contents
+        if not (self.experimental_config and self.experimental_config.local_cluster.enabled):
+            # Step temporary paths can be worker-only (e.g. S3L0 chunk staging).
+            driver_payload = {**self.payload_contents, "workflow": []}
+        check_storage_access(driver_payload, storage_options, self.job_id)
         self._check_worker_storage_access(storage_options)
 
         # Init the command that will be used to trigger the processor

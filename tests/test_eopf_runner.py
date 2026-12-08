@@ -555,6 +555,68 @@ def test_init_checks_driver_storage_before_workers_and_validation(init_context, 
     validate.assert_not_called()
 
 
+def test_gateway_driver_does_not_require_worker_temporary_paths(init_context, mocker):
+    """Keep worker-only staging paths out of driver checks without changing the payload."""
+    ctx = init_context
+    staging = str(ctx.config_dir / "worker-only" / "job-id")
+    ctx.caller.payload_contents = {
+        "workflow": [{"name": "S3L0Processor.1", "parameters": {"temporary_path": staging}}],
+    }
+    original_workflow = ctx.caller.payload_contents["workflow"]
+    disk_check = mocker.patch(
+        "rs_dpr_service.dask.storage_access_check._check_disk_write",
+        return_value="not mounted in the driver",
+    )
+    driver_check = mocker.spy(eopf_runner, "check_storage_access")
+
+    ctx.caller.init()
+
+    disk_check.assert_not_called()
+    driver_check.assert_called_once_with({"workflow": []}, [], ctx.caller.job_id)
+    ctx.worker_checks.assert_called_once_with([])
+    assert ctx.caller.payload_contents["workflow"] is original_workflow
+    assert original_workflow[0]["parameters"]["temporary_path"] == staging
+
+
+def test_local_cluster_rejects_unwritable_step_temporary_path(init_context, mocker):
+    """LocalCluster tasks use the Job filesystem, so their staging paths must be writable there."""
+    ctx = init_context
+    ctx.caller.experimental_config = eopf_runner.ExperimentalConfig(local_cluster={"enabled": True})
+    ctx.caller.payload_contents = {
+        "workflow": [{"name": "S3L0Processor.1", "parameters": {"temporary_path": "/worker-only/job-id"}}],
+    }
+    mocker.patch(
+        "rs_dpr_service.dask.storage_access_check._check_disk_write",
+        return_value="not mounted in the driver",
+    )
+    validate = mocker.patch.object(ctx.caller, "_validate_payload")
+
+    with pytest.raises(RuntimeError, match="S3L0Processor.1.temporary_path: not mounted in the driver"):
+        ctx.caller.init()
+
+    ctx.worker_checks.assert_not_called()
+    validate.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["product", "general"])
+def test_gateway_driver_still_checks_other_output_paths(init_context, mocker, kind):
+    """Do not exempt output products or EOPF temporary folders from driver checks."""
+    ctx = init_context
+    if kind == "product":
+        ctx.caller.payload_contents = {"io": {"output_products": [{"id": "out", "path": "/read-only/out"}]}}
+    else:
+        ctx.caller.payload_contents = {"general_configuration": {"temporary__folder_local": "/read-only/tmp"}}
+    mocker.patch(
+        "rs_dpr_service.dask.storage_access_check._check_disk_write",
+        return_value="not writable",
+    )
+
+    with pytest.raises(RuntimeError, match="not writable"):
+        ctx.caller.init()
+
+    ctx.worker_checks.assert_not_called()
+
+
 @pytest.mark.parametrize("local_mode", [False, True])
 @pytest.mark.parametrize("worker_failure", [False, True])
 def test_init_checks_each_gateway_worker_and_closes_connections(
@@ -661,7 +723,10 @@ def test_storage_checks_execute_on_real_dask_workers(mocker, tmp_path, missing):
     product = tmp_path / "input.txt"
     if not missing:
         product.write_text("test data", encoding="utf-8")
-    caller.payload_contents = {"io": {"input_products": [{"id": "input", "path": str(product)}]}}
+    caller.payload_contents = {
+        "io": {"input_products": [{"id": "input", "path": str(product)}]},
+        "workflow": [{"name": "S3L0Processor.1", "parameters": {"temporary_path": str(tmp_path / "staging")}}],
+    }
     gateway = mocker.patch("dask_gateway.Gateway").return_value.__enter__.return_value
     cluster = gateway.connect.return_value.__enter__.return_value
 
@@ -678,6 +743,31 @@ def test_storage_checks_execute_on_real_dask_workers(mocker, tmp_path, missing):
                 caller._check_worker_storage_access([])  # pylint: disable=protected-access
         else:
             caller._check_worker_storage_access([])  # pylint: disable=protected-access
+
+
+def test_gateway_worker_rejects_unwritable_step_temporary_path(init_context, mocker):
+    """The driver skips worker staging, but a worker failure still prevents preflight."""
+    ctx = init_context
+    mocker.stop(ctx.worker_checks)
+    ctx.caller.payload_contents = {
+        "workflow": [{"name": "S3L0Processor.1", "parameters": {"temporary_path": "/worker-only/job-id"}}],
+    }
+    gateway = mocker.patch("dask_gateway.Gateway").return_value.__enter__.return_value
+    cluster = gateway.connect.return_value.__enter__.return_value
+    client = cluster.get_client.return_value.__enter__.return_value
+    client.scheduler_info.return_value = {"workers": {"worker-a": {}}}
+    client.submit.side_effect = lambda function, payload, options, job_id, **_kwargs: function(payload, options, job_id)
+    disk_check = mocker.patch(
+        "rs_dpr_service.dask.storage_access_check._check_disk_write",
+        return_value="not mounted on the worker",
+    )
+    validate = mocker.patch.object(ctx.caller, "_validate_payload")
+
+    with pytest.raises(RuntimeError, match="S3L0Processor.1.temporary_path: not mounted on the worker"):
+        ctx.caller.init()
+
+    disk_check.assert_called_once_with("/worker-only/job-id")
+    validate.assert_not_called()
 
 
 @pytest.mark.parametrize("validation_fails", [False, True])
