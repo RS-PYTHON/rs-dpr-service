@@ -49,7 +49,8 @@ def runner_container(manifest: dict) -> dict:
     return manifest["spec"]["template"]["spec"]["containers"][0]
 
 
-def test_build_job_manifest_sets_the_processing_fields_and_keeps_the_template():
+@pytest.mark.parametrize("processor_name", ["s3l0", "mockup", "unknown-processor"])
+def test_build_job_manifest_sets_the_processing_fields_and_keeps_the_template(processor_name):
     """The processing fields are set in the parsed template, the other template fields are kept."""
     job_config = load_job_config(DEFAULT_CONFIG_PATH)
     job_config["template"]["spec"]["template"]["spec"]["tolerations"] = [{"key": "role", "value": "driver"}]
@@ -59,11 +60,11 @@ def test_build_job_manifest_sets_the_processing_fields_and_keeps_the_template():
     manifest = build_job_manifest(
         job_config,
         job_id=JOB_ID,
-        processor_name="s3l0",
+        processor_name=processor_name,
         image="ghcr.io/rs-python/dask/l0/k8s:tag",
         env=env,
         namespace="processing",
-        s3_secret_name="rs-dpr-service-obs",  # nosec B105: not a secret
+        s3_secret_name="rs-dpr-service-obs",  # nosec B105: test-only fake secret
     )
 
     container = runner_container(manifest)
@@ -74,9 +75,41 @@ def test_build_job_manifest_sets_the_processing_fields_and_keeps_the_template():
     assert container["command"] == ["python", "-u", "-m", "rs_dpr_service.runner.eopf_runner"]
     assert {"name": "PAYLOAD_SUBPATH", "value": env["PAYLOAD_SUBPATH"]} in container["env"]
     assert container["envFrom"] == [{"secretRef": {"name": "rs-dpr-service-obs"}}, {"secretRef": {"name": JOB_NAME}}]
-    assert container["resources"]["limits"]["memory"] == "4Gi"
+    assert container["resources"] == {
+        "requests": {"cpu": "500m", "memory": "16Gi"},
+        "limits": {"cpu": "1", "memory": "16Gi"},
+    }
     # The template is not modified
     assert "image" not in runner_container(job_config["template"])
+
+
+def test_job_resources_come_from_the_template():
+    """Keep deployment overrides without mutating their template."""
+    config = load_job_config(DEFAULT_CONFIG_PATH)
+    runner_container(config["template"])["resources"]["limits"]["memory"] = "16Gi"
+
+    manifest = build_job_manifest(
+        config,
+        job_id=JOB_ID,
+        processor_name="mockup",
+        image="image:tag",
+        env={},
+        namespace="processing",
+        s3_secret_name="test-secret",  # nosec B105: test-only fake secret
+    )
+
+    assert runner_container(manifest)["resources"]["limits"]["memory"] == "16Gi"
+    runner_container(manifest)["resources"]["limits"]["memory"] = "8Gi"
+    assert runner_container(config["template"])["resources"]["limits"]["memory"] == "16Gi"
+
+
+def test_load_config_rejects_retired_processor_resources(tmp_path):
+    """Require migration rather than silently ignoring old resource settings."""
+    path = tmp_path / "processing-job.yaml"
+    path.write_text("template:\n  kind: Job\nresources:\n  s3l0: {}\n", encoding="utf-8")
+
+    with pytest.raises(ProcessingJobError, match="processor overrides are no longer supported"):
+        load_job_config(path)
 
 
 def test_build_runner_env_maps_the_user_input_and_the_service_env(monkeypatch):
@@ -151,7 +184,7 @@ def test_submit_creates_the_token_secret_owned_by_the_job(launcher):
 
     secret = launcher.core.create_namespaced_secret.call_args.args[1]
     assert name == JOB_NAME
-    assert secret["stringData"] == {"JUPYTERHUB_API_TOKEN": "user-token"}
+    assert secret["stringData"] == {"JUPYTERHUB_API_TOKEN": "user-token"}  # nosec B105: test-only fake token
     owner = launcher.core.patch_namespaced_secret.call_args.args[2]["metadata"]["ownerReferences"][0]
     assert (owner["kind"], owner["name"], owner["uid"]) == ("Job", JOB_NAME, "uid-1")
 

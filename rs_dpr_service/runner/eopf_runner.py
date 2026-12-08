@@ -42,6 +42,7 @@ from opentelemetry.trace import Status, StatusCode
 from opentelemetry.trace.span import Span, SpanContext
 from packaging.version import Version
 
+from rs_dpr_service.dask.storage_access_check import check_storage_access
 from rs_dpr_service.utils import settings
 from rs_dpr_service.utils.init_opentelemetry import (
     init_traces,
@@ -298,7 +299,7 @@ class ProcessorCaller:
 
                 packages = sorted(f"{dist.metadata['Name']}=={dist.version}" for dist in distributions())
                 logger.debug(
-                    f"[JOB:{self.job_id}] " f"Python package versions:\n{json.dumps(packages, indent=2)}",
+                    f"[JOB:{self.job_id}] Python package versions:\n{json.dumps(packages, indent=2)}",
                 )
                 self.init()
                 log_driver_resources(self.job_id, self.working_dir)
@@ -339,42 +340,7 @@ class ProcessorCaller:
         s3_config_dir = self.data["s3_config_dir"]
         payload_subpath = self.data["payload_subpath"]
         self.s3_report_dir = self.data["s3_report_dir"]
-
-        # Check if s3_config_dir is a local path or S3 path
-        is_local = not s3_config_dir.startswith(("s3://", "S3://"))
-
-        if is_local:
-            # Local path: use it directly without downloading from S3
-            local_config_dir = s3_config_dir
-            self.s3 = None
-        else:
-            # S3 path: download the configuration folder from the S3 bucket
-            from eopf.common.file_utils import (  # pylint: disable=import-outside-toplevel
-                AnyPath,
-            )
-
-            self.s3 = AnyPath(
-                s3_config_dir,
-                key=os.environ["S3_ACCESSKEY"],
-                secret=os.environ["S3_SECRETKEY"],
-                client_kwargs={
-                    "endpoint_url": os.environ["S3_ENDPOINT"],
-                    "region_name": os.environ["S3_REGION"],
-                },
-            )
-
-            # Download the configuration folder from the S3 bucket into a local temp folder.
-            # NOTE: AnyPath.get returns either a str with old eopf versions, or another AnyPath with newest versions.
-            downloaded_dir: AnyPath | str = self.s3.get(recursive=True)
-            if isinstance(downloaded_dir, AnyPath):
-                if hasattr(downloaded_dir, "fs_path"):  # CPM >= 3.0.0rc4
-                    local_config_dir = downloaded_dir.fs_path
-                elif hasattr(downloaded_dir, "path"):
-                    local_config_dir = downloaded_dir.path
-                else:
-                    raise AttributeError("Downloaded AnyPath has neither 'fs_path' nor 'path'")
-            else:
-                local_config_dir = downloaded_dir
+        local_config_dir = self._download_configuration(s3_config_dir)
 
         logger.info(f"[JOB:{self.job_id}] The dpr processing task started in {s3_config_dir}")
 
@@ -396,6 +362,9 @@ class ProcessorCaller:
 
         # Customize the payload file values
         self.customize_payload_file(payload_file)
+        storage_options = self._collect_storage_options(self.payload_contents)
+        check_storage_access(self.payload_contents, storage_options, self.job_id)
+        self._check_worker_storage_access(storage_options)
 
         # Init the command that will be used to trigger the processor
         self.command = [
@@ -404,8 +373,76 @@ class ProcessorCaller:
             "local",
             payload_file,
         ]
+        self._validate_payload(payload_file)
 
-        # Validate the payload file (only in newest versions)
+    def _download_configuration(self, s3_config_dir: str) -> str:
+        """Download S3 configuration or use its local directory."""
+        if not s3_config_dir.startswith(("s3://", "S3://")):
+            self.s3 = None
+            return s3_config_dir
+
+        from eopf.common.file_utils import (
+            AnyPath,  # pylint: disable=import-outside-toplevel
+        )
+
+        self.s3 = AnyPath(
+            s3_config_dir,
+            key=os.environ["S3_ACCESSKEY"],
+            secret=os.environ["S3_SECRETKEY"],
+            client_kwargs={
+                "endpoint_url": os.environ["S3_ENDPOINT"],
+                "region_name": os.environ["S3_REGION"],
+            },
+        )
+        downloaded_dir: AnyPath | str = self.s3.get(recursive=True)
+        if isinstance(downloaded_dir, AnyPath):
+            if hasattr(downloaded_dir, "fs_path"):
+                return downloaded_dir.fs_path
+            if hasattr(downloaded_dir, "path"):
+                return downloaded_dir.path
+            raise AttributeError("Downloaded AnyPath has neither 'fs_path' nor 'path'")
+        return downloaded_dir
+
+    def _check_worker_storage_access(self, storage_options: list[dict]):
+        """Check each active Gateway worker without blocking its event loop."""
+        if self.experimental_config and self.experimental_config.local_cluster.enabled:
+            return
+
+        from dask_gateway import Gateway  # pylint: disable=import-outside-toplevel
+        from dask_gateway.auth import (  # pylint: disable=import-outside-toplevel
+            BasicAuth,
+            JupyterHubAuth,
+        )
+
+        auth = (
+            BasicAuth(os.environ["LOCAL_DASK_USERNAME"], os.environ["LOCAL_DASK_PASSWORD"])
+            if settings.LOCAL_MODE
+            else JupyterHubAuth(api_token=self.cluster_info.jupyter_token)
+        )
+        with Gateway(address=self.dask_gateway_address, auth=auth) as gateway:
+            with gateway.connect(self.cluster_info.cluster_instance, shutdown_on_close=False) as cluster:
+                with cluster.get_client(set_as_default=False) as dask_client:
+                    dask_client.wait_for_workers(1, timeout=60)
+                    workers = dask_client.scheduler_info()["workers"]
+                    if not workers:
+                        raise RuntimeError("No active Dask workers available for storage checks")
+                    checks = [
+                        dask_client.submit(
+                            check_storage_access,
+                            self.payload_contents,
+                            storage_options,
+                            self.job_id,
+                            workers=[worker],
+                            allow_other_workers=False,
+                            pure=False,
+                        )
+                        for worker in workers
+                    ]
+                    dask_client.gather(checks)
+
+    @staticmethod
+    def _validate_payload(payload_file: str):
+        """Run EOPF preflight without replacing existing log handlers."""
         import eopf  # pylint: disable=import-outside-toplevel
 
         if Version(eopf.__version__) >= Version("3.1.0rc1"):
@@ -700,21 +737,14 @@ class ProcessorCaller:
             raise RuntimeError("TODO: handle bucket credentials from a 'secrets.json' file")
         credentials = s3fs.S3FileSystem(**store_params["storage_options"])
 
-        # Input or output product ?
-        is_output = io_key == "output_products"
-        is_input = not is_output
-
-        def remove_local_path():
-            """Remove product on local disk"""
-            if local_path.is_file() or local_path.is_symlink():
-                local_path.unlink()
-            elif local_path.is_dir():
-                shutil.rmtree(local_path)
-
-        if is_input:
+        if io_key == "output_products":
+            self._remove_local_product(local_path)
+            if self.experimental_config.local_files.upload_output:
+                self.to_be_uploaded.append((credentials, str(local_path), s3_path))
+        else:
             # Remove the existing input product on local disk
             if self.experimental_config.local_files.overwrite_input:
-                remove_local_path()
+                self._remove_local_product(local_path)
 
             # Download the product locally if not already there
             if not local_path.exists():
@@ -722,16 +752,16 @@ class ProcessorCaller:
                 local_path.parent.mkdir(parents=True, exist_ok=True)
                 credentials.get(s3_path, local_path, recursive=True)
 
-        if is_output:
-            # Always remove the existing output product on local disk
-            remove_local_path()
-
-            # The output product will be uploaded at the end of the processor
-            if self.experimental_config.local_files.upload_output:
-                self.to_be_uploaded.append((credentials, str(local_path), s3_path))
-
         # Use the local path in the payload file
         original_product["path"] = str(local_path)
+
+    @staticmethod
+    def _remove_local_product(local_path: Path):
+        """Remove an existing local product without following symlinks."""
+        if local_path.is_file() or local_path.is_symlink():
+            local_path.unlink()
+        elif local_path.is_dir():
+            shutil.rmtree(local_path)
 
     def trigger(self):
         """Trigger eopf-cpm execution"""

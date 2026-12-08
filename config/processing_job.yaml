@@ -41,20 +41,7 @@ template:
             resources:
               requests:
                 cpu: "500m"
-                memory: "2Gi"
+                memory: "16Gi"
               limits:
                 cpu: "1"
-                memory: "2Gi"
-
-# Driver resources by processor name (GenericProcessor.get_processor_name()), replacing the
-# default resources of the template. Measure the driver memory peak of each processor before
-# setting these values: the driver memory depends on the processor implementation.
-# TODO Is specific resources for each processor needed, or do we use the same values for each one?
-resources:
-  s3l0:
-    requests:
-      cpu: "500m"
-      memory: "4Gi"
-    limits:
-      cpu: "1"
-      memory: "4Gi"
+                memory: "16Gi"

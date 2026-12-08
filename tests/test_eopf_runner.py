@@ -65,6 +65,8 @@ def test_runner_imports_from_image_subset_without_service(tmp_path):
         "__init__.py",
         "runner/__init__.py",
         "runner/eopf_runner.py",
+        "dask/__init__.py",
+        "dask/storage_access_check.py",
         "utils/__init__.py",
         "utils/settings.py",
         "utils/logging.py",
@@ -170,6 +172,7 @@ def test_main_prepares_local_payload_and_runs_eopf(runner_env, monkeypatch, mock
     monkeypatch.setenv("S3_REPORT_DIR", str(tmp_path))
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     mocker.patch.object(eopf_runner, "init_traces")
+    mocker.patch.object(eopf_runner.ProcessorCaller, "_check_worker_storage_access")
     mocker.patch.dict(sys.modules, {"eopf": types.SimpleNamespace(__version__="3.0.0")})
     payload = tmp_path / "payload.yaml"
     payload.write_text(
@@ -271,8 +274,9 @@ def test_eopf_subprocess_reports_failures_and_redacts_logs(mocker, tmp_path, ret
     mocker.patch.object(eopf_runner.subprocess, "Popen", return_value=process)
     log_info = mocker.patch.object(eopf_runner.logger, "info")
 
+    span = mocker.Mock()
     with pytest.raises(RuntimeError, match=cause) as error:
-        caller._launch_eopf_subprocess(mocker.Mock(), {})  # pylint: disable=protected-access
+        caller._launch_eopf_subprocess(span, {})  # pylint: disable=protected-access
 
     assert str(error.value).endswith("Reading https://***@host/product\nfailed")
     assert Path(caller.log_path).read_text(encoding="utf-8") == "Reading https://***@host/product\nfailed\n"
@@ -433,6 +437,7 @@ def fixture_init_context(mocker, monkeypatch, tmp_path):
         assert not list(reports_dir.iterdir())
 
     customize_payload = mocker.patch.object(caller, "customize_payload_file", side_effect=customize)
+    worker_checks = mocker.patch.object(caller, "_check_worker_storage_access")
     caller.data = {
         "s3_config_dir": str(config_dir),
         "payload_subpath": "nested/../nested/payload.yaml",
@@ -449,6 +454,7 @@ def fixture_init_context(mocker, monkeypatch, tmp_path):
         anypath_init=anypath_init,
         download=download,
         customize_payload=customize_payload,
+        worker_checks=worker_checks,
     )
 
 
@@ -533,6 +539,145 @@ def test_processor_caller_init_validates_payload_with_recent_eopf(init_context, 
         args=[str(ctx.payload_file), "--level", "preflight"],
         standalone_mode=False,
     )
+
+
+def test_init_checks_driver_storage_before_workers_and_validation(init_context, mocker):
+    """Fail before worker submission and preflight when the driver cannot read a product."""
+    ctx = init_context
+    missing = str(ctx.config_dir / "missing-adf.json")
+    ctx.caller.payload_contents = {"io": {"adfs": [{"id": "adf", "path": missing}]}}
+    validate = mocker.patch.object(ctx.caller, "_validate_payload")
+
+    with pytest.raises(RuntimeError, match="adf: no file or folder found"):
+        ctx.caller.init()
+
+    ctx.worker_checks.assert_not_called()
+    validate.assert_not_called()
+
+
+@pytest.mark.parametrize("local_mode", [False, True])
+@pytest.mark.parametrize("worker_failure", [False, True])
+def test_init_checks_each_gateway_worker_and_closes_connections(
+    init_context,
+    mocker,
+    monkeypatch,
+    local_mode,
+    worker_failure,
+):
+    """Pin checks to every worker and preserve the cluster even when a check fails."""
+    from dask_gateway.auth import (  # pylint: disable=import-outside-toplevel
+        BasicAuth,
+        JupyterHubAuth,
+    )
+
+    ctx = init_context
+    mocker.stop(ctx.worker_checks)
+    monkeypatch.setattr(eopf_runner.settings, "LOCAL_MODE", local_mode)
+    monkeypatch.setenv("LOCAL_DASK_USERNAME", "local-user")
+    monkeypatch.setenv("LOCAL_DASK_PASSWORD", "test-password")
+    gateway_class = mocker.patch("dask_gateway.Gateway")
+    gateway = gateway_class.return_value.__enter__.return_value
+    cluster = gateway.connect.return_value.__enter__.return_value
+    client = cluster.get_client.return_value.__enter__.return_value
+    client.scheduler_info.return_value = {"workers": {"worker-a": {}, "worker-b": {}}}
+    ctx.caller.payload_contents = {"io": {}}
+    validate = mocker.patch.object(ctx.caller, "_validate_payload")
+    if worker_failure:
+        client.gather.side_effect = RuntimeError("worker disk inaccessible")
+        with pytest.raises(RuntimeError, match="worker disk inaccessible"):
+            ctx.caller.init()
+        validate.assert_not_called()
+    else:
+        ctx.caller.init()
+        validate.assert_called_once()
+
+    auth = gateway_class.call_args.kwargs["auth"]
+    assert isinstance(auth, BasicAuth if local_mode else JupyterHubAuth)
+    gateway.connect.assert_called_once_with(ctx.caller.cluster_info.cluster_instance, shutdown_on_close=False)
+    cluster.get_client.assert_called_once_with(set_as_default=False)
+    client.wait_for_workers.assert_called_once_with(1, timeout=60)
+    assert client.submit.call_args_list == [
+        mocker.call(
+            eopf_runner.check_storage_access,
+            {"io": {}},
+            [],
+            ctx.caller.job_id,
+            workers=[worker],
+            allow_other_workers=False,
+            pure=False,
+        )
+        for worker in ("worker-a", "worker-b")
+    ]
+    client.gather.assert_called_once()
+    cluster.get_client.return_value.__exit__.assert_called_once()
+    gateway.connect.return_value.__exit__.assert_called_once()
+    gateway_class.return_value.__exit__.assert_called_once()
+
+
+def test_local_cluster_checks_storage_without_connecting_to_gateway(init_context, mocker):
+    """Keep local debugging independent of the Gateway."""
+    ctx = init_context
+    mocker.stop(ctx.worker_checks)
+    ctx.caller.experimental_config = eopf_runner.ExperimentalConfig(local_cluster={"enabled": True})
+    gateway = mocker.patch("dask_gateway.Gateway")
+    driver_check = mocker.spy(eopf_runner, "check_storage_access")
+
+    ctx.caller.init()
+
+    driver_check.assert_called_once_with({}, [], ctx.caller.job_id)
+    gateway.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_init_fails_if_gateway_workers_do_not_start(init_context, mocker, timeout):
+    """Do not silently skip worker checks on an empty cluster."""
+    ctx = init_context
+    mocker.stop(ctx.worker_checks)
+    gateway = mocker.patch("dask_gateway.Gateway").return_value.__enter__.return_value
+    cluster = gateway.connect.return_value.__enter__.return_value
+    client = cluster.get_client.return_value.__enter__.return_value
+    client.scheduler_info.return_value = {"workers": {}}
+    if timeout:
+        client.wait_for_workers.side_effect = TimeoutError("No active Dask workers")
+    validate = mocker.patch.object(ctx.caller, "_validate_payload")
+
+    expected_error = TimeoutError if timeout else RuntimeError
+    with pytest.raises(expected_error, match="No active Dask workers"):
+        ctx.caller.init()
+
+    client.submit.assert_not_called()
+    validate.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_storage_checks_execute_on_real_dask_workers(mocker, tmp_path, missing):
+    """Execute the packaged check as Dask tasks and propagate actual filesystem failures."""
+    from distributed import (  # pylint: disable=import-outside-toplevel
+        Client,
+        LocalCluster,
+    )
+
+    caller = _make_processor_caller(mocker)
+    product = tmp_path / "input.txt"
+    if not missing:
+        product.write_text("test data", encoding="utf-8")
+    caller.payload_contents = {"io": {"input_products": [{"id": "input", "path": str(product)}]}}
+    gateway = mocker.patch("dask_gateway.Gateway").return_value.__enter__.return_value
+    cluster = gateway.connect.return_value.__enter__.return_value
+
+    with LocalCluster(
+        processes=False,
+        n_workers=2,
+        threads_per_worker=1,
+        memory_limit=0,
+        dashboard_address=None,
+    ) as workers:
+        cluster.get_client.side_effect = lambda **kwargs: Client(workers, **kwargs)
+        if missing:
+            with pytest.raises(RuntimeError, match="input: no file or folder found"):
+                caller._check_worker_storage_access([])  # pylint: disable=protected-access
+        else:
+            caller._check_worker_storage_access([])  # pylint: disable=protected-access
 
 
 @pytest.mark.parametrize("validation_fails", [False, True])

@@ -106,7 +106,11 @@ def load_job_config(path: Path) -> dict:
     template = job_config.get("template")
     if not isinstance(template, dict) or template.get("kind") != "Job":
         raise ProcessingJobError(f"{str(path)!r} must contain a 'template' Kubernetes Job")
-    job_config.setdefault("resources", {})
+    if "resources" in job_config:
+        raise ProcessingJobError(
+            "Move driver resources into template.spec.template.spec.containers; "
+            "processor overrides are no longer supported",
+        )
     return job_config
 
 
@@ -206,8 +210,6 @@ def build_job_manifest(  # pylint: disable=too-many-arguments
         {"secretRef": {"name": s3_secret_name}},
         {"secretRef": {"name": name}},
     ]
-    if resources := job_config["resources"].get(processor_name):
-        container["resources"] = copy.deepcopy(resources)
     return manifest
 
 
@@ -219,8 +221,8 @@ def describe_pod_failure(pod: Any) -> str:
         if terminated := status.state.terminated:
             if terminated.reason == "OOMKilled":
                 return (
-                    "the EOPF driver ran out of memory (OOMKilled). Increase the driver memory of this "
-                    "processor in the processing Job configuration"
+                    "the EOPF driver ran out of memory (OOMKilled). Increase the driver memory "
+                    "in the processing Job template"
                 )
             return f"container terminated with exit code {terminated.exit_code} ({terminated.reason})"
         if waiting := status.state.waiting:
@@ -293,41 +295,52 @@ class ProcessingJobLauncher:
         Raises:
             ProcessingJobError: the Job failed, was deleted, or its pod cannot start.
         """
-        namespace = self.settings.namespace
         log_thread: threading.Thread | None = None
         try:
             while True:
-                try:
-                    job = self.batch.read_namespaced_job_status(name, namespace)
-                except ApiException as error:
-                    if error.status == 404:
-                        raise ProcessingJobError(f"Kubernetes Job {name!r} was deleted") from error
-                    raise
+                job = self._read_job_status(name)
                 pod = self._get_pod(name)
 
-                if log_thread is None and pod and pod.status.phase in ("Running", "Succeeded", "Failed"):
-                    log_thread = threading.Thread(
-                        target=self._relay_logs,
-                        args=(pod.metadata.name, job_id),
-                        daemon=True,
-                    )
-                    log_thread.start()
+                if log_thread is None:
+                    log_thread = self._start_log_thread(pod, job_id)
 
                 if job.status.succeeded:
                     return
-                failed = next(
-                    (cond for cond in job.status.conditions or [] if cond.type == "Failed" and cond.status == "True"),
-                    None,
-                )
-                if failed:
-                    reason = describe_pod_failure(pod) or f"{failed.reason}: {failed.message}"
-                    raise ProcessingJobError(f"Kubernetes Job {name!r} failed: {reason}")
+                self._check_job_failed(name, job, pod)
                 self._check_pod_can_start(name, pod)
                 time.sleep(self.settings.poll_seconds)
         finally:
             # Let the last log lines arrive before the job status changes
             if log_thread:
                 log_thread.join(timeout=30)
+
+    def _read_job_status(self, name: str) -> Any:
+        """Read the Job status and explain deletion."""
+        try:
+            return self.batch.read_namespaced_job_status(name, self.settings.namespace)
+        except ApiException as error:
+            if error.status == 404:
+                raise ProcessingJobError(f"Kubernetes Job {name!r} was deleted") from error
+            raise
+
+    def _start_log_thread(self, pod: Any, job_id: str) -> threading.Thread | None:
+        """Start relaying logs once the pod has started."""
+        if not pod or pod.status.phase not in ("Running", "Succeeded", "Failed"):
+            return None
+        thread = threading.Thread(target=self._relay_logs, args=(pod.metadata.name, job_id), daemon=True)
+        thread.start()
+        return thread
+
+    @staticmethod
+    def _check_job_failed(name: str, job: Any, pod: Any):
+        """Raise an explicit error when Kubernetes marks the Job failed."""
+        failed = next(
+            (cond for cond in job.status.conditions or [] if cond.type == "Failed" and cond.status == "True"),
+            None,
+        )
+        if failed:
+            reason = describe_pod_failure(pod) or f"{failed.reason}: {failed.message}"
+            raise ProcessingJobError(f"Kubernetes Job {name!r} failed: {reason}")
 
     def delete(self, job_id: str) -> bool:
         """Delete the Job of a dpr-service job, which stops its pod. Return False if not found."""
