@@ -46,62 +46,26 @@ message contains the error details.
 
 ## How a processor is run
 
-![DPR processing sequence](../images/dask-eopf-logging-prefect.svg)
+EOPF processors run in a dedicated Kubernetes Job, in both local and cluster modes.
+Only SAFE to Zarr conversion and dynamic tasktable retrieval run as Dask tasks.
+The former EOPF Dask-task fallback and inline execution in rs-dpr-service have been removed.
+`DPR_PROCESSING_IN_KUBERNETES_JOB` is no longer used.
 
-EOPF payload validation runs in the worker before processing. DPR restores the worker's
-existing root logging handlers and level afterward, including when validation fails,
-so EOPF CLI logging configuration cannot permanently disable Dask log forwarding.
-Validation itself uses EOPF's console logging; processing logs resume forwarding after validation.
+EOPF payload validation runs in the driver before processing. DPR restores the driver's
+existing root logging handlers and level afterward, including when validation fails.
 
 Two kinds of Docker images are involved:
 
 | Image | Content | Role |
 |---|---|---|
-| `rs-dpr-service_py<python>-<dask>` | The web service. | Receives the requests, connects to the Dask cluster as a client, submits the processor run, stores the jobs in a PostgreSQL database, streams the logs. |
-| `dask/<processor>/k8s` | The DPR processor, EOPF CPM and their dependencies, plus the `rs_dpr_service` code sent to the workers. | The scheduler and workers of the Dask cluster of the processor, created through Dask Gateway (see [Dask images](https://github.com/RS-PYTHON/rs-workflow-env/blob/develop/docs/dask_images.md)). |
-
-```mermaid
-flowchart LR
-    flow["Prefect flow<br/>process-generic"]
-    gateway["Envoy Gateway"]
-    dpr["rs-dpr-service pod<br/>(Dask client)"]
-    subgraph cluster["Dask cluster of the processor"]
-        scheduler["Dask scheduler"]
-        main["Dask worker:<br/>EOPF main code<br/>(eopf trigger, its own Dask client)"]
-        workers["Dask workers:<br/>processing unit tasks"]
-    end
-    s3[("Object storage")]
-    flow -- "POST /dpr/processes/{processor}/execution" --> gateway --> dpr
-    dpr -- "1. submit one task" --> scheduler --> main
-    main -- "2. submit the processing tasks" --> scheduler
-    scheduler --> workers
-    workers -- "read inputs, write outputs" --> s3
-```
-
-1. rs-dpr-service connects to the Dask cluster of the processor and submits a single task, that runs the EOPF
-   triggering command (`eopf trigger` with the payload file) in a sub-process of a Dask worker, and forwards its
-   logs. Before running the command, this task prepares the payload file (see [Payload file](#payload-file)).
-2. EOPF reads the payload file and runs the processing units of the processor: it submits their tasks to the same
-   Dask cluster, that distributes them on its workers. The workers read the inputs and write the outputs directly
-   in the object storage.
-
-In a typical Dask architecture, the main code that submits the tasks runs on the client side, i.e. in the
-rs-dpr-service pod. Here it runs on a worker of the Dask cluster, because the EOPF main code needs too many resources
-(memory, processor dependencies) to run in the web service.
-
-The task that runs the EOPF main code only waits for its sub-process, so it calls the Dask
-[`secede()`](https://distributed.dask.org/en/stable/task-launch.html) function at its start: it leaves the thread pool
-of the worker, and all the threads of the worker stay available for the processing tasks. Otherwise, as many
-concurrent jobs as threads in the cluster would hold all the threads, and wait forever for their processing tasks.
-
-The cancellation of a job sets a Dask event that makes the worker kill the EOPF sub-process.
+| `rs-dpr-service_py<python>-<dask>` | The web service. | Receives requests, creates and monitors processing Jobs, stores their status in PostgreSQL and streams logs. |
+| `dask/<processor>/k8s` | The DPR processor, EOPF CPM and their dependencies, plus the standalone runner. | The driver Job and the Dask scheduler/workers (see [Dask images](https://github.com/RS-PYTHON/rs-workflow-env/blob/develop/docs/dask_images.md)). |
 
 ### Execution in a Kubernetes Job
 
-When `DPR_PROCESSING_IN_KUBERNETES_JOB` is true (default outside the local mode), rs-dpr-service no longer submits
-the EOPF main code to a Dask worker: it creates one Kubernetes Job per execution, that runs the
+rs-dpr-service creates one Kubernetes Job per EOPF execution, that runs the
 [standalone driver](#experimental-standalone-driver) and connects to the Dask cluster of the processor as a client.
-The SAFE to Zarr conversion and the local mode (`RSPY_LOCAL_MODE` or local Dask cluster) keep the Dask task path.
+The SAFE to Zarr conversion keeps its Dask task path.
 
 ```mermaid
 flowchart LR
@@ -120,25 +84,56 @@ flowchart LR
    option as the Job image: the driver and the workers always have the same EOPF, processor, Python and Dask versions.
 2. It builds the Job from the `template` of `config/processing_job.yaml` (or of the file given by
    `DPR_PROCESSING_JOB_CONFIG`). The request values are set in the parsed manifest, never substituted in the YAML
-   text. The container resources come from the `resources` entry of the processor (`s3l0`, `s1l0`, `mockup`...,
-   see `get_processor_name`), or from the template.
-3. The JupyterHub token of the request goes in a Secret created for the Job and owned by it, so that Kubernetes
-   deletes it with the Job. The S3 credentials come from the existing Secret named by `DPR_PROCESSING_JOB_S3_SECRET`.
+   text. All processors use the runner container resources from the template: requests of `500m` CPU / `16Gi`
+   memory and limits of `1` CPU / `16Gi` memory by default. Change
+   `template.spec.template.spec.containers[name=eopf-runner].resources` to override them for all processors.
+   The former top-level `resources` mapping by processor is no longer supported; move custom values into the
+   template before upgrading. In Helm, the template is configured through `processingJob.config`.
+3. The JupyterHub token of the request, or the local Gateway's basic-auth credentials, goes in a Secret created for
+   the Job and owned by it, so that Kubernetes deletes it with the Job. The S3 credentials come from the existing
+   Secret named by `DPR_PROCESSING_JOB_S3_SECRET`.
 4. rs-dpr-service polls the Job status every `DPR_PROCESSING_JOB_POLL_SECONDS` seconds (default 5) and relays the
    Pod logs to the job logs. It reports an explicit error for an OOM-killed driver or an image pull error.
 5. The cancellation (`DELETE /dpr/jobs/{job_id}`) deletes the Job: the runner receives SIGTERM and stops EOPF.
 
 | Environment variable | Default | Description |
 |---|---|---|
-| `DPR_PROCESSING_IN_KUBERNETES_JOB` | `true`, `false` in local mode | Run the processors in Kubernetes Jobs. |
 | `DPR_PROCESSING_JOB_NAMESPACE` | `processing` | Namespace of the Jobs. |
 | `DPR_PROCESSING_JOB_S3_SECRET` | (required) | Secret with the `S3_ACCESSKEY` and `S3_SECRETKEY` keys. |
-| `DPR_PROCESSING_JOB_CONFIG` | `config/processing_job.yaml` | Job template and resources by processor. |
+| `DPR_PROCESSING_JOB_CONFIG` | `config/processing_job.yaml` | Job template, including shared driver resources. |
 | `DPR_PROCESSING_JOB_POLL_SECONDS` | `5` | Job status polling period. |
 
 The service account of rs-dpr-service needs, in the Job namespace: `create` and `delete` on `jobs`, `get` on
 `jobs/status`, `create`, `patch` and `delete` on `secrets`, `list` on `pods` and `get` on `pods/log`. The
-rs-dpr-service Helm chart creates them with `processingJob.enabled` (default `true`).
+rs-dpr-service Helm chart always creates these permissions. The former `processingJob.enabled` switch has been removed.
+
+#### Manual test on an existing installation
+
+The manual RBAC manifest in `rs_dpr_service/dask/test_service_account.yaml` targets the
+`rs-dpr-service-py-3-13-18-dask-2026-7-1` Deployment in namespace `processing`.
+It creates the ServiceAccount, Role and RoleBinding, but does not modify the Deployment.
+With a service image containing the Job launcher already deployed, run from the repository root:
+
+```shell
+kubectl apply -f rs_dpr_service/dask/test_service_account.yaml
+kubectl patch deployment rs-dpr-service-py-3-13-18-dask-2026-7-1 -n processing --type=strategic -p '{
+  "spec": {"template": {"spec": {
+    "serviceAccountName": "rs-dpr-service-py-3-13-18-dask-2026-7-1",
+    "automountServiceAccountToken": true,
+    "containers": [{
+      "name": "rs-dpr-service-py-3-13-18-dask-2026-7-1",
+      "env": [
+        {"name": "DPR_PROCESSING_JOB_NAMESPACE", "value": "processing"},
+        {"name": "DPR_PROCESSING_JOB_S3_SECRET", "value": "rs-dpr-service-py-3-13-18-dask-2026-7-1-obs"}
+      ]
+    }]
+  }}}
+}'
+kubectl rollout status deployment/rs-dpr-service-py-3-13-18-dask-2026-7-1 -n processing --timeout=180s
+```
+
+The explicit Pod-level `automountServiceAccountToken: true` overrides the ServiceAccount default (`false`).
+These manual Deployment changes may be overwritten by Helm/GitOps; use the chart configuration for a lasting setup.
 
 ### Experimental standalone driver
 
@@ -185,17 +180,28 @@ reports. The Job's success/failure reflects the runner exit status; it does not 
 For a subsequent execution, delete the previous Job only after it has finished, then create it again.
 Check `kubectl describe job -n processing test-job` and Pod logs if the completion wait times out.
 
-The base image build copies the runner plus `utils/settings.py`, `utils/logging.py` and
-`utils/init_opentelemetry.py`, preserving the `rs_dpr_service` package layout. This reuses the service helpers
+The base image build copies the runner plus `dask/__init__.py`, `dask/storage_access_check.py`,
+`utils/runtime.py`, `utils/settings.py`, `utils/logging.py`,
+`utils/init_opentelemetry.py` and its dependency `utils/probes.py`, preserving the `rs_dpr_service` package layout.
+This reuses the service helpers
 without installing the service and its database dependencies. `runner/runner_requirements.txt` lists the runtime
 dependencies, including FastAPI and the instrumentation modules imported by the shared OpenTelemetry helper.
 EOPF, the processor and `opentelemetry-instrumentation-eopf` remain supplied by the derived processor image;
 Python, Dask and Gateway versions remain controlled by the image build. Do not install the full service wheel
 in the processor image: its dependency constraints can replace the processor's Python/Dask environment.
 
+#### Local debugging with breakpoints
+
+Follow [Debug a processor locally](https://github.com/RS-PYTHON/rs-documentation/blob/develop/docs/developers/debug-processor.md)
+to mount a processor checkout in its existing image and use VS Code.
+The tutorial reuses `ProcessorCaller` for preparation, then calls `EORunner` directly with a single-process
+`LocalCluster`. Launching the normal runner module instead starts EOPF in a subprocess.
+This replaces the old inline execution in rs-dpr-service and does not require a `localcluster` service image.
+It is a manual debug session, not an API job or a test of production concurrency.
+
 ### Payload file
 
-The payload files follow the format of EOPF CPM v3. Before triggering the processor, the Dask worker:
+The payload files follow the format of EOPF CPM v3. Before triggering the processor, the driver runner:
 
 - writes the Dask cluster to use in the `context_managers` section of the payload, with the
   `eopf.dask_utils.dask_context_manager.DaskContext` context manager (Dask Gateway address, cluster instance and
@@ -204,7 +210,17 @@ The payload files follow the format of EOPF CPM v3. Before triggering the proces
   variables for the processor: `S3_KEY`, `S3_SECRET`, `S3_URL`, `S3_REGION`, and `S3_SECRETS_JSON_BASE64` that
   defines the `s3input` alias. All the input products must use the same credentials,
 - checks that the processor can access its products, so that an access problem stops the job before the processing
-  instead of after it. The checks run on the Dask worker, where the processor runs: they see the disks mounted on the
+  instead of after it. The checks run first in the driver, then as ordinary tasks pinned to each currently active
+  Gateway worker, not on their async event loops. The runner waits up to 60 seconds for at least one worker.
+  This temporary connection neither scales nor shuts down the existing cluster. Failures prevent EOPF from starting.
+  With the experimental `local_cluster` configuration, only the driver is checked: its workers use the same pod
+  filesystem and environment. These checks do not guarantee access from workers added or replaced later.
+  Product paths must be accessible in both the driver and worker environments; a local file copied only into the
+  driver is not shared with Gateway workers. Workflow-step `parameters.temporary_path` is checked only on the
+  Gateway workers: processors such as S3L0 use it to stage chunks in distributed tasks, and the driver need not
+  mount that directory. With `local_cluster`, it is checked in the Job pod instead. This exception does not apply
+  to output products or EOPF's `general_configuration` temporary folders.
+  The checks see the disks mounted on the
   worker and the files of its image (e.g. `/opt/dask-l0/s3_adf_l0cfg.json` of the L0 processors). The environment
   variables of the paths are expanded and all the problems found are reported together:
     - on S3, with the credentials and the endpoint given to the processor in the payload (`storage_options` of each
@@ -310,13 +326,16 @@ file of rs-workflow-env.
 For tests and debugging, the request body can contain an `experimental_config` section (see
 [settings.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/settings.py)):
 
-- `local_cluster`: run the processor with a Dask `LocalCluster` created by EOPF inside a single worker of the Dask
-  cluster (or, in local mode, inside the `ghcr.io/rs-python/dask/<processor>/localcluster` container, which contains
-  both rs-dpr-service and the processor and allows to put breakpoints in the EOPF and processor code). By default,
+- `local_cluster`: run the processor with a Dask `LocalCluster` created by EOPF inside the driver Job. By default,
   the `LocalCluster` has one worker per CPU, with 10 GiB of memory and a single thread per worker. It can also be
   enabled for all the jobs with the `DPR_LOCAL_CLUSTER=true` environment variable of rs-dpr-service,
 - `local_files`: with a `LocalCluster`, download the inputs from the object storage to a local folder, run the
   processor on the local files, then upload the outputs.
+
+The old `localcluster` image and inline service execution are not needed for these options.
+For single-process IDE debugging, see [Local debugging with breakpoints](#local-debugging-with-breakpoints).
+The tutorial's `processes=False` override is applied directly to the prepared EOPF context; it is not currently
+exposed by `experimental_config.local_cluster` in API requests.
 
 ## Integrate a new processor
 
