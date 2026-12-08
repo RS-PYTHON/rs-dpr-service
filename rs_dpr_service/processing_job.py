@@ -106,11 +106,6 @@ def load_job_config(path: Path) -> dict:
     template = job_config.get("template")
     if not isinstance(template, dict) or template.get("kind") != "Job":
         raise ProcessingJobError(f"{str(path)!r} must contain a 'template' Kubernetes Job")
-    if "resources" in job_config:
-        raise ProcessingJobError(
-            "Move driver resources into template.spec.template.spec.containers; "
-            "processor overrides are no longer supported",
-        )
     return job_config
 
 
