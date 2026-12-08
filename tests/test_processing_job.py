@@ -64,7 +64,7 @@ def test_build_job_manifest_sets_the_processing_fields_and_keeps_the_template(pr
         image="ghcr.io/rs-python/dask/l0/k8s:tag",
         env=env,
         namespace="processing",
-        s3_secret_name="rs-dpr-service-obs",  # nosec B105: test-only fake secret
+        s3_secret_name="rs-dpr-service-obs",  # nosec B106: not an actual secret
     )
 
     container = runner_container(manifest)
@@ -95,7 +95,7 @@ def test_job_resources_come_from_the_template():
         image="image:tag",
         env={},
         namespace="processing",
-        s3_secret_name="test-secret",  # nosec B105: test-only fake secret
+        s3_secret_name="test-secret",  # nosec B106: not an actual secret
     )
 
     assert runner_container(manifest)["resources"]["limits"]["memory"] == "16Gi"
