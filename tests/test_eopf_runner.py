@@ -65,8 +65,12 @@ def test_runner_imports_from_image_subset_without_service(tmp_path):
         "__init__.py",
         "runner/__init__.py",
         "runner/eopf_runner.py",
+        "runner/conversion_runner.py",
         "dask/__init__.py",
+        "dask/call_dask.py",
         "dask/storage_access_check.py",
+        "safe_to_zarr.py",
+        "s1_slc_s1ard_format.py",
         "utils/__init__.py",
         "utils/settings.py",
         "utils/logging.py",
@@ -84,7 +88,9 @@ sys.path = [{str(tmp_path)!r}] + [
     path for path in sys.path if os.path.realpath(path or ".") != {str(root.parent)!r}
 ]
 import rs_dpr_service.runner.eopf_runner as runner
+import rs_dpr_service.runner.conversion_runner as conversion
 assert runner.__file__.startswith({str(tmp_path)!r})
+assert conversion.__file__.startswith({str(tmp_path)!r})
 assert 'rs_dpr_service.main' not in sys.modules
 assert 'psycopg2' not in sys.modules
 assert 'eopf' not in sys.modules

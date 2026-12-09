@@ -357,6 +357,17 @@ def test_convert_safe_to_zarr_runs_safe_to_zarr_module(mocker, monkeypatch, conv
     logger_info.assert_any_call("[JOB:job-1] eopf log line", extra={call_dask.EOPF_OUTPUT_LOG_ATTR: True})
 
 
+def test_convert_safe_to_zarr_runs_from_packaged_sources(mocker):
+    """The Job can run the packaged converter without an uploaded ZIP."""
+    popen = _mock_conversion_subprocess(mocker, [], result='{"message": "Conversion finished"}')
+
+    call_dask.convert_safe_to_zarr({"safe_uri": "input.SAFE"}, handle_sigterm=True)
+
+    assert popen.call_args.kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(
+        Path(call_dask.__file__).resolve().parents[2],
+    )
+
+
 @pytest.mark.parametrize(
     "worker_value, expected",
     [(None, call_dask.CONVERSION_DASK_NUM_WORKERS), ("4", "4")],

@@ -14,6 +14,7 @@
 
 """Tests for rs_dpr_service.processing_job."""
 
+import json
 from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace as NS
@@ -152,6 +153,30 @@ def test_local_mode_uses_kubernetes_jobs_by_default(monkeypatch):
     assert GenericProcessor.runs_in_kubernetes_job()
 
 
+def test_conversion_manifest_uses_cpm_entrypoint_and_preserves_resources():
+    """Reuse the template, credentials and scheduling with a conversion command."""
+    data = {"input_safe_path": "s3://input/product.SAFE", "output_zarr_dir_path": "s3://out/zarr", "zarr_format": 3}
+    env = build_runner_env(JOB_ID, "conversion", data, get_cluster_info(), "http://gateway")
+    manifest = build_job_manifest(
+        load_job_config(DEFAULT_CONFIG_PATH),
+        job_id=JOB_ID,
+        processor_name="conversion",
+        image="cpm3:test",
+        env=env,
+        namespace="processing",
+        s3_secret_name="s3-test",
+    )
+    container = runner_container(manifest)
+    assert container["command"] == ["python", "-u", "-m", "rs_dpr_service.runner.conversion_runner"]
+    assert container["terminationMessagePath"] == "/dev/termination-log"
+    assert container["terminationMessagePolicy"] == "File"
+    assert container["resources"]["limits"]["memory"] == "16Gi"
+    assert env["INPUT_SAFE_PATH"] == data["input_safe_path"]
+    assert env["ZARR_FORMAT"] == "3"
+    assert "S3_CONFIG_DIR" not in env
+    assert not any("SECRET" in key or "TOKEN" in key for key in env)
+
+
 @pytest.fixture(name="launcher")
 def launcher_fixture(mocker):
     """Launcher with mocked Kubernetes APIs."""
@@ -227,9 +252,44 @@ def test_wait_returns_when_the_job_succeeds_and_relays_the_logs(launcher):
     launcher.batch.read_namespaced_job_status.side_effect = [make_job(), make_job(succeeded=1)]
     launcher.core.list_namespaced_pod.return_value = NS(items=[make_pod("Running")])
 
-    launcher.wait(JOB_NAME, JOB_ID)
+    assert launcher.wait(JOB_NAME, JOB_ID) == "{}"
 
     launcher._relay_logs.assert_called_once_with("pod-1", JOB_ID)  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize(
+    "message,expected_error",
+    [
+        (
+            json.dumps(
+                {
+                    "message": "Conversion finished",
+                    "safe_uri": "s3://in/product.SAFE",
+                    "zarr_uri": "s3://out/product.zarr",
+                    "eopf_version": "3.1",
+                    "product_format": "s1ard-1.2.0",
+                    "warning": "S1 ARD compatibility",
+                },
+            ),
+            None,
+        ),
+        ("", "no valid JSON"),
+        ('{"message":', "no valid JSON"),
+        ('{"message": "finished"}', "incomplete result"),
+        ("[]", "incomplete result"),
+        (None, "without a terminated runner result"),
+    ],
+)
+def test_wait_recovers_conversion_result_or_reports_transport_failure(launcher, message, expected_error):
+    """No missing, truncated or malformed result can become a successful conversion."""
+    launcher.batch.read_namespaced_job_status.return_value = make_job(succeeded=1)
+    terminated = NS(message=message) if message is not None else None
+    launcher.core.list_namespaced_pod.return_value = NS(items=[make_pod("Succeeded", terminated=terminated)])
+    if expected_error:
+        with pytest.raises(ProcessingJobError, match=expected_error):
+            launcher.wait(JOB_NAME, JOB_ID, conversion=True)
+    else:
+        assert launcher.wait(JOB_NAME, JOB_ID, conversion=True) == message
 
 
 @pytest.mark.parametrize(
@@ -280,7 +340,7 @@ def test_manage_processing_job_runs_the_job_with_the_dask_cluster_image(mocker, 
         args = launcher.submit.call_args.args
         assert args[2] == "image:tag"
         assert args[4] == {"JUPYTERHUB_API_TOKEN": "token"}  # nosec B105: test-only fake token
-        launcher.wait.assert_called_once_with(JOB_NAME, processor.job_logger.job_id)
+        launcher.wait.assert_called_once_with(JOB_NAME, processor.job_logger.job_id, conversion=False)
     else:
         launcher.submit.assert_not_called()
 
