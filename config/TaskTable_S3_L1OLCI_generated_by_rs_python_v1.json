@@ -354,12 +354,18 @@
             {
                 "name": "S03OLCEFR",
                 "type": "folder",
-                "engine": "cpm_zarr"
+                "engine": "cpm_zarr",
+                "writer_params": {
+                    "use_obstore": true
+                }
             },
             {
                 "name": "S03OLCERR",
                 "type": "folder",
-                "engine": "cpm_zarr"
+                "engine": "cpm_zarr",
+                "writer_params": {
+                    "use_obstore": true
+                }
             }
         ]
     },

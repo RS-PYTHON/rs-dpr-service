@@ -617,7 +617,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -625,7 +626,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -633,7 +635,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -641,7 +644,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -649,7 +653,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -657,7 +662,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -665,7 +671,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -673,7 +680,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -681,7 +689,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -689,7 +698,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -697,7 +707,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -705,7 +716,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -713,7 +725,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -721,7 +734,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -729,39 +743,43 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
                 "name": "CADU_OLCI_INTERMEDIATE",
                 "type": "folder",
-                "engine": "cpm_zarr"
+                "engine": "cpm_zarr",
+                "writer_params": {"use_obstore": true}
             },
-            {"name": "CADU_SLSTR_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
-            {"name": "CADU_SRAL_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
+            {"name": "CADU_SLSTR_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr", "writer_params": {"use_obstore": true}},
+            {"name": "CADU_SRAL_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr", "writer_params": {"use_obstore": true}},
             {
                 "name": "APID_INTERMEDIATE",
                 "type": "folder",
                 "engine": "cpm_zarr",
-                "writer_params": {"align_chunks": true},
+                "writer_params": {"align_chunks": true, "use_obstore": true},
                 "reopen_params": {"chunks": null}
             },
             {
                 "name": "GRANULE_INTERMEDIATE",
                 "type": "folder",
                 "engine": "cpm_zarr",
+                "writer_params": {"use_obstore": true},
                 "reopen_params": {"chunks": null}
             },
             {
                 "name": "SORTING_INTERMEDIATE",
                 "type": "folder",
                 "engine": "cpm_zarr",
+                "writer_params": {"use_obstore": true},
                 "reopen_params": {"chunks": null}
             },
-            {"name": "ISP_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
-            {"name": "MANOEUVRING_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
-            {"name": "METADATA_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
-            {"name": "FORMATTING_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"}
+            {"name": "ISP_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr", "writer_params": {"use_obstore": true}},
+            {"name": "MANOEUVRING_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr", "writer_params": {"use_obstore": true}},
+            {"name": "METADATA_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr", "writer_params": {"use_obstore": true}},
+            {"name": "FORMATTING_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr", "writer_params": {"use_obstore": true}}
         ]
     },
     "queries": [
