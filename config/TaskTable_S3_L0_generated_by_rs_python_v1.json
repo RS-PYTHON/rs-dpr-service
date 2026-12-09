@@ -604,18 +604,7 @@
             {
                 "name": "S3ACADUS",
                 "type": "file",
-                "engine": "cadu",
-                "reader_params": {
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
-                }
+                "engine": "cadu"
             }
         ],
         "adfs": [
@@ -671,16 +660,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -689,16 +669,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -707,16 +678,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -725,16 +687,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -743,16 +696,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -761,16 +705,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -779,16 +714,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -797,16 +723,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -815,16 +732,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -833,16 +741,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -851,16 +750,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -869,16 +759,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -887,16 +768,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -905,16 +777,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
@@ -923,16 +786,7 @@
                 "engine": "cpm_zarr",
                 "writer_params": {
                     "mode": "w",
-                    "compute": true,
-                    "retry_config": {
-                        "max_retries": 5,
-                        "retry_timeout": 60,
-                        "backoff": {
-                            "init_backoff": 0.1,
-                            "max_backoff": 15,
-                            "base": 2
-                        }
-                    }
+                    "compute": true
                 }
             },
             {
