@@ -18,11 +18,12 @@ and write its outputs and temporary files, on S3 and on the disks of the worker.
 
 The checks run where the processor runs: they see the disks mounted on the worker and the files of its image (e.g.
 the configuration files of the L0 processors), and access S3 with s3fs, like the processor: with the storage options
-of the payload, else the S3 credentials of the worker environment.
+of the payload (only those of s3fs), else the S3 credentials of the worker environment.
 
 This module is uploaded to the dask cluster: only import the standard library at the top of it.
 """
 
+import inspect
 import json
 import logging
 import os
@@ -113,6 +114,26 @@ def _payload_paths(payload: dict, all_storage_options: list[dict]) -> tuple[list
         return [entry for entry in paths if isinstance(entry[1], str) and _scheme(entry[1]) in ("s3", *DISK_SCHEMES)]
 
     return checked(to_read), checked(to_write)
+
+
+def _s3_file_system(storage_options: dict | None):
+    """
+    Return the s3fs file system of the storage options of a product.
+
+    The storage options are given to the processor, which may use other libraries than s3fs to access S3, with their
+    own options: e.g. the obstore retry_config of the EOPF uploads. s3fs gives the options that it doesn't know to the
+    aiobotocore session, which rejects them, so only the parameters of s3fs.S3FileSystem are kept.
+    """
+    import s3fs  # pylint: disable=import-outside-toplevel
+
+    # Read the parameters from s3fs.core, as the tests mock s3fs.S3FileSystem
+    parameters = inspect.signature(s3fs.core.S3FileSystem.__init__).parameters
+    s3fs_options = {
+        key: value
+        for key, value in (storage_options or {}).items()
+        if key in parameters and parameters[key].kind is not inspect.Parameter.VAR_KEYWORD
+    }
+    return s3fs.S3FileSystem(**s3fs_options)
 
 
 def _scheme(path: str) -> str:
@@ -253,8 +274,6 @@ def check_storage_access(payload: dict, all_storage_options: list[dict], job_id:
     Raises:
         RuntimeError: With all the access problems found.
     """
-    import s3fs  # pylint: disable=import-outside-toplevel
-
     to_read, to_write = _payload_paths(_expand_env_vars(payload), _expand_env_vars(all_storage_options))
     if not to_read and not to_write:
         return
@@ -267,7 +286,7 @@ def check_storage_access(payload: dict, all_storage_options: list[dict], job_id:
     for name, path, storage_options in to_read:
         if _scheme(path) == "s3":
             # NOTE: s3fs caches its instances, so they are shared by the products with the same storage options
-            problem, missing = _check_s3_read(s3fs.S3FileSystem(**(storage_options or {})), path)
+            problem, missing = _check_s3_read(_s3_file_system(storage_options), path)
         else:
             problem, missing = _check_disk_read(_disk_path(path))
         if missing and name in GENERATED_ADFS:
@@ -278,7 +297,7 @@ def check_storage_access(payload: dict, all_storage_options: list[dict], job_id:
     for name, path, storage_options in to_write:
         warning = None
         if _scheme(path) == "s3":
-            problem, warning = _check_s3_write(s3fs.S3FileSystem(**(storage_options or {})), path)
+            problem, warning = _check_s3_write(_s3_file_system(storage_options), path)
         else:
             problem = _check_disk_write(_disk_path(path))
         if problem:

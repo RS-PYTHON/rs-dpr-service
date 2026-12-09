@@ -108,6 +108,30 @@ def test_check_storage_access_granted(s3, tmp_path, mocker):
     s3.put_object.assert_not_called()
 
 
+def test_check_storage_access_s3fs_options_only(s3):
+    """
+    s3fs is only given its own storage options: the options of the other libraries used by the processor, e.g. the
+    obstore retry_config of the EOPF uploads, are rejected by the aiobotocore session of s3fs.
+    """
+    s3fs_options = {**STORAGE_OPTIONS, "max_concurrency": 1}
+    options = {**s3fs_options, "retry_config": {"max_retries": 5, "retry_timeout": 60}, "kwargs": {}}
+    check_storage_access(_payload(inputs=[("in", "s3://bucket/in.zarr")], storage_options=options), [], "job")
+    assert s3.storage_options == [s3fs_options]
+
+
+def test_s3_file_system_real_s3fs(blockbuster):
+    """
+    The S3 file system of storage options with a retry_config can create its aiobotocore session, which raises
+    "TypeError: AioSession.__init__() got an unexpected keyword argument 'retry_config'" with all the options.
+    """
+    # aiobotocore reads its configuration files in the event loop of s3fs, as on the dask workers
+    blockbuster.deactivate()
+    options = {**STORAGE_OPTIONS, "retry_config": {"max_retries": 5}}
+    file_system = storage_access_check._s3_file_system(options)  # pylint: disable=protected-access
+    file_system.connect()  # creates the aiobotocore session, without any request
+    assert file_system.storage_options == STORAGE_OPTIONS
+
+
 def test_check_storage_access_nothing_to_check(s3):
     """A payload without S3 or disk path is not checked."""
     check_storage_access({}, [], "job")
