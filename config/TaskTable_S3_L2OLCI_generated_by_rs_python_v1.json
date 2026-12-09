@@ -75,18 +75,7 @@
       {
         "name": "S3OLCIL1",
         "type": "file",
-        "engine": "cpm_zarr",
-        "reader_params": {
-          "retry_config": {
-            "max_retries": 5,
-            "retry_timeout": 60,
-            "backoff": {
-              "init_backoff": 0.1,
-              "max_backoff": 15,
-              "base": 2
-            }
-          }
-        }
+        "engine": "cpm_zarr"
       }
     ],
     "adfs": [
@@ -208,16 +197,7 @@
         "engine": "cpm_zarr",
         "writer_params": {
           "mode": "w",
-          "compute": true,
-          "retry_config": {
-            "max_retries": 5,
-            "retry_timeout": 60,
-            "backoff": {
-              "init_backoff": 0.1,
-              "max_backoff": 15,
-              "base": 2
-            }
-          }
+          "compute": true
         }
       }
     ]
