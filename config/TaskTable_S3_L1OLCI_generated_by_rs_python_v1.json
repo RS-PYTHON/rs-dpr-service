@@ -120,22 +120,66 @@
             {
                 "name": "S3OLCIL0_1",
                 "type": "file",
-                "engine": "cpm_zarr"
+                "engine": "cpm_zarr",
+                "reader_params": {
+                    "retry_config": {
+                        "max_retries": 5,
+                        "retry_timeout": 60,
+                        "backoff": {
+                            "init_backoff": 0.1,
+                            "max_backoff": 15,
+                            "base": 2
+                        }
+                    }
+                }
             },
             {
                 "name": "S3OLCIL0_2",
                 "type": "file",
-                "engine": "cpm_zarr"
+                "engine": "cpm_zarr",
+                "reader_params": {
+                    "retry_config": {
+                        "max_retries": 5,
+                        "retry_timeout": 60,
+                        "backoff": {
+                            "init_backoff": 0.1,
+                            "max_backoff": 15,
+                            "base": 2
+                        }
+                    }
+                }
             },
             {
                 "name": "S3OLCIL0_3",
                 "type": "file",
-                "engine": "cpm_zarr"
+                "engine": "cpm_zarr",
+                "reader_params": {
+                    "retry_config": {
+                        "max_retries": 5,
+                        "retry_timeout": 60,
+                        "backoff": {
+                            "init_backoff": 0.1,
+                            "max_backoff": 15,
+                            "base": 2
+                        }
+                    }
+                }
             },
             {
                 "name": "S3NAVL0_1",
                 "type": "file",
-                "engine": "cpm_zarr"
+                "engine": "cpm_zarr",
+                "reader_params": {
+                    "retry_config": {
+                        "max_retries": 5,
+                        "retry_timeout": 60,
+                        "backoff": {
+                            "init_backoff": 0.1,
+                            "max_backoff": 15,
+                            "base": 2
+                        }
+                    }
+                }
             }
         ],
         "adfs": [
@@ -406,12 +450,38 @@
             {
                 "name": "S03OLCEFR",
                 "type": "folder",
-                "engine": "cpm_zarr"
+                "engine": "cpm_zarr",
+                "writer_params": {
+                    "mode": "w",
+                    "compute": true,
+                    "retry_config": {
+                        "max_retries": 5,
+                        "retry_timeout": 60,
+                        "backoff": {
+                            "init_backoff": 0.1,
+                            "max_backoff": 15,
+                            "base": 2
+                        }
+                    }
+                }
             },
             {
                 "name": "S03OLCERR",
                 "type": "folder",
-                "engine": "cpm_zarr"
+                "engine": "cpm_zarr",
+                "writer_params": {
+                    "mode": "w",
+                    "compute": true,
+                    "retry_config": {
+                        "max_retries": 5,
+                        "retry_timeout": 60,
+                        "backoff": {
+                            "init_backoff": 0.1,
+                            "max_backoff": 15,
+                            "base": 2
+                        }
+                    }
+                }
             }
         ]
     },
