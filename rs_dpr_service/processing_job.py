@@ -13,11 +13,11 @@
 # limitations under the License.
 
 """
-Run the EOPF processors in Kubernetes Jobs: one Job per processing.
+Run EOPF processors and SAFE conversions in Kubernetes Jobs: one Job per execution.
 
 The Job runs rs_dpr_service.runner.eopf_runner, the EOPF driver, which connects to the existing
 Dask cluster of the processor. rs-dpr-service creates the Job, follows its status and its logs,
-and deletes it on cancellation.
+and deletes it on cancellation. Conversions instead run conversion_runner with a local threaded scheduler.
 """
 
 import copy
@@ -49,6 +49,8 @@ DEFAULT_CONFIG_PATH = Path(__file__).parent.parent / "config" / "processing_job.
 
 CONTAINER_NAME = "eopf-runner"
 RUNNER_COMMAND = ["python", "-u", "-m", "rs_dpr_service.runner.eopf_runner"]
+CONVERSION_COMMAND = ["python", "-u", "-m", "rs_dpr_service.runner.conversion_runner"]
+CONVERSION_RESULT_PATH = "/dev/termination-log"
 
 
 # Container waiting reasons that Kubernetes retries forever: fail the processing instead of waiting.
@@ -133,13 +135,22 @@ def build_runner_env(
             "JOB_ID": job_id,
             "PROCESSOR_NAME": processor_name,
             "RSPY_LOCAL_MODE": "true" if LOCAL_MODE else "false",
-            "S3_CONFIG_DIR": data["s3_config_dir"],
-            "PAYLOAD_SUBPATH": data["payload_subpath"],
-            "S3_REPORT_DIR": data["s3_report_dir"],
             "DASK_GATEWAY_ADDRESS": dask_gateway_address,
             "DASK_CLUSTER_INSTANCE": cluster_info.cluster_instance or "",
             "DASK_CLUSTER_LABEL": cluster_info.cluster_label,
         }
+        if processor_name == "conversion":
+            env.update(
+                INPUT_SAFE_PATH=data["input_safe_path"],
+                OUTPUT_ZARR_DIR_PATH=data["output_zarr_dir_path"],
+                ZARR_FORMAT=str(data.get("zarr_format", 2)),
+            )
+        else:
+            env.update(
+                S3_CONFIG_DIR=data["s3_config_dir"],
+                PAYLOAD_SUBPATH=data["payload_subpath"],
+                S3_REPORT_DIR=data["s3_report_dir"],
+            )
     except KeyError as error:
         raise ProcessingJobError(f"Missing processing input: {error}") from error
     if experimental_config := data.get("experimental_config"):
@@ -195,7 +206,10 @@ def build_job_manifest(  # pylint: disable=too-many-arguments
         containers.insert(0, container)
 
     container["image"] = image
-    container["command"] = RUNNER_COMMAND
+    container["command"] = CONVERSION_COMMAND if processor_name == "conversion" else RUNNER_COMMAND
+    if processor_name == "conversion":
+        container["terminationMessagePath"] = CONVERSION_RESULT_PATH
+        container["terminationMessagePolicy"] = "File"
     container.pop("args", None)
     # Keep the static env vars of the template, unless this processing sets them
     container["env"] = [item for item in container.get("env", []) if item.get("name") not in env]
@@ -283,7 +297,7 @@ class ProcessingJobLauncher:
         logger.info(f"[JOB:{job_id}] Kubernetes Job {name!r} created with image {image!r}")
         return name
 
-    def wait(self, name: str, job_id: str) -> None:
+    def wait(self, name: str, job_id: str, *, conversion: bool = False) -> str:
         """
         Wait for the end of the Job and relay the logs of its pod.
 
@@ -300,7 +314,7 @@ class ProcessingJobLauncher:
                     log_thread = self._start_log_thread(pod, job_id)
 
                 if job.status.succeeded:
-                    return
+                    return self._conversion_result(pod) if conversion else str({})
                 self._check_job_failed(name, job, pod)
                 self._check_pod_can_start(name, pod)
                 time.sleep(self.settings.poll_seconds)
@@ -308,6 +322,23 @@ class ProcessingJobLauncher:
             # Let the last log lines arrive before the job status changes
             if log_thread:
                 log_thread.join(timeout=30)
+
+    @staticmethod
+    def _conversion_result(pod: Any) -> str:
+        """Read a successful conversion result without parsing its logs."""
+        statuses = pod.status.container_statuses or [] if pod and pod.status else []
+        terminated = next((status.state.terminated for status in statuses if status.name == CONTAINER_NAME), None)
+        if not terminated:
+            raise ProcessingJobError("Conversion Job completed without a terminated runner result")
+        message = terminated.message or ""
+        try:
+            result = json.loads(message)
+        except json.JSONDecodeError as error:
+            raise ProcessingJobError("Conversion Job returned no valid JSON result") from error
+        required = ("message", "eopf_version", "safe_uri", "zarr_uri")
+        if not isinstance(result, dict) or any(not isinstance(result.get(key), str) for key in required):
+            raise ProcessingJobError("Conversion Job returned an incomplete result")
+        return message
 
     def _read_job_status(self, name: str) -> Any:
         """Read the Job status and explain deletion."""

@@ -32,7 +32,7 @@ This module rebuilds the S1 ARD layout from the DataTree read by CPM 3.0.0 (befo
 without copying the measurement data) and from the XML and TIFF files of the SAFE product.
 The result is NOT compatible with the CPM 3.0.0 SLC model: this is written in its STAC metadata.
 
-This module runs in the EOPF Dask worker (see safe_to_zarr.py), where eopf, lxml and xarray are installed.
+This module runs in the CPM conversion Job (see safe_to_zarr.py), where eopf, lxml and xarray are installed.
 """
 
 import copy

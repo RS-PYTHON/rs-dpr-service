@@ -56,7 +56,7 @@ class GenericProcessor(BaseProcessor):
     NOTE: a new instance of this class is called for every endpoint call.
     """
 
-    # False for the processors that do not run the EOPF runner (they override manage_dask_tasks)
+    # Extension point for processors overriding manage_dask_tasks instead of using a Job
     supports_kubernetes_job: bool = True
 
     def __init__(
@@ -178,7 +178,7 @@ class GenericProcessor(BaseProcessor):
                     )
                 return self.job_logger.get_execute_result()
 
-            # Conversion keeps its Dask task path; connect outside the event loop.
+            # Connect outside the event loop for processors opting out of Jobs.
             dask_client = await asyncio.to_thread(
                 self.cluster_handler.setup_dask_connection,
                 self.job_logger.job_id,
@@ -225,7 +225,7 @@ class GenericProcessor(BaseProcessor):
 
     @classmethod
     def runs_in_kubernetes_job(cls) -> bool:
-        """Use Jobs for EOPF and Dask tasks for conversion."""
+        """Use a dedicated Kubernetes Job for processor execution."""
         return cls.supports_kubernetes_job
 
     def manage_processing_job(self, data: dict):
@@ -256,12 +256,16 @@ class GenericProcessor(BaseProcessor):
                 )
                 launcher = ProcessingJobLauncher()
                 credentials = (
-                    {
-                        "LOCAL_DASK_USERNAME": os.environ["LOCAL_DASK_USERNAME"],
-                        "LOCAL_DASK_PASSWORD": os.environ["LOCAL_DASK_PASSWORD"],
-                    }
-                    if LOCAL_MODE
-                    else {"JUPYTERHUB_API_TOKEN": self.cluster_handler.cluster_info.jupyter_token}
+                    {}
+                    if processor_name == "conversion"
+                    else (
+                        {
+                            "LOCAL_DASK_USERNAME": os.environ["LOCAL_DASK_USERNAME"],
+                            "LOCAL_DASK_PASSWORD": os.environ["LOCAL_DASK_PASSWORD"],
+                        }
+                        if LOCAL_MODE
+                        else {"JUPYTERHUB_API_TOKEN": self.cluster_handler.cluster_info.jupyter_token}
+                    )
                 )
                 name = launcher.submit(
                     job_id,
@@ -271,7 +275,7 @@ class GenericProcessor(BaseProcessor):
                     credentials,
                 )
                 self.job_logger.log_job_execution(JobStatus.running, 50, f"Kubernetes Job {name!r} running")
-                launcher.wait(name, job_id)
+                result = launcher.wait(name, job_id, conversion=processor_name == "conversion")
 
             except ProcessingJobError as e:
                 self._handle_error(span, e, str(e))
@@ -280,8 +284,7 @@ class GenericProcessor(BaseProcessor):
                 self._handle_error(span, e, f"Processing Job failed: {traceback.format_exc()}")
                 return
 
-        # The runner returns no result for now, as the Dask task did
-        self.job_logger.log_job_execution(JobStatus.successful, 100, str({}))
+        self.job_logger.log_job_execution(JobStatus.successful, 100, result)
 
     def manage_dask_tasks(self, dask_client: Client, data: dict):
         """Submit non-EOPF tasks in processors overriding this method."""

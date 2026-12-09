@@ -25,6 +25,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -34,6 +35,7 @@ import uuid
 import zipfile
 from collections import deque
 from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from importlib import reload
 from io import BytesIO
@@ -80,24 +82,25 @@ LOG_TAIL_SIZE = 20
 CONVERSION_DASK_NUM_WORKERS = "1"
 
 
-def log_worker_resources(job_id: str, directory: str):
+def log_worker_resources(job_id: str, directory: str, role: str = "Dask worker"):
     """
-    Log the memory limit and free disk space of the dask worker, to help diagnose the worker deaths.
+    Log the container memory limit and free disk space.
 
     Args:
         job_id: job id
         directory: working directory, on the disk where the processing writes its local files
+        role: process description in the diagnostic
     """
     try:
         memory_limit = get_memory_limit()
         memory = format_bytes(memory_limit) if memory_limit else "no limit"
         disk = shutil.disk_usage(directory)
         logger.info(
-            f"[JOB:{job_id}] Dask worker {get_ip_address()!r} resources: container memory limit: {memory}, "
+            f"[JOB:{job_id}] {role} {get_ip_address()!r} resources: container memory limit: {memory}, "
             f"free disk space in {directory!r}: {format_bytes(disk.free)} / {format_bytes(disk.total)}",
         )
     except Exception as exception:  # pylint: disable=broad-exception-caught
-        logger.debug(f"[JOB:{job_id}] Cannot read the dask worker resources: {exception}")
+        logger.debug(f"[JOB:{job_id}] Cannot read the {role.lower()} resources: {exception}")
 
 
 def _should_flush_log_batch(batch: list[str], last_flush: float) -> bool:
@@ -428,7 +431,23 @@ class ClusterInfo:
     cluster_instance: str | None = ""
 
 
-def convert_safe_to_zarr(cfg: dict, s3_env: dict[str, str] | None = None, job_id: str = ""):
+@contextmanager
+def conversion_sigterm(proc: subprocess.Popen):
+    """Forward Kubernetes cancellation to the conversion subprocess."""
+    previous = signal.signal(signal.SIGTERM, lambda _signum, _frame: proc.terminate())
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def convert_safe_to_zarr(
+    cfg: dict,
+    s3_env: dict[str, str] | None = None,
+    job_id: str = "",
+    *,
+    handle_sigterm: bool = False,
+):
     """
     Convert from legacy product (safe format) into Zarr format using EOPF in a subprocess.
 
@@ -440,28 +459,32 @@ def convert_safe_to_zarr(cfg: dict, s3_env: dict[str, str] | None = None, job_id
         s3_env: S3 bucket credentials env vars (see S3_ENV_VARS) from the calling service, passed to the
             subprocess because they are not set in the dask worker environment.
         job_id: job id, to forward the subprocess output to the job log stream
+        handle_sigterm: forward Job termination to the child process (main thread only)
     """
 
     # Serialize the config
     cfg_str = json.dumps(cfg)
 
-    # Find the ZIP that this code lives in
+    # Jobs use installed sources; uploaded ZIPs remain supported for existing callers.
     module_path = Path(__file__).resolve()
     zip_path = Path(str(module_path).split(".zip", maxsplit=1)[0] + ".zip")
-    if not zip_path.is_file():
+    if module_path.is_file():
+        python_path = module_path.parents[2]
+    elif zip_path.is_file():
+        python_path = zip_path
+    else:
         raise RuntimeError(f"Cannot locate rs_dpr_service.zip at {zip_path}")
 
-    # Prepare an env that lets Python import from inside the ZIP
+    # Make the same packaged conversion code importable in the subprocess.
     env = os.environ.copy()
     env.update(s3_env or {})
-    # prepend the zip onto PYTHONPATH (so zipimport will kick in)
-    env["PYTHONPATH"] = str(zip_path) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(python_path) + os.pathsep + env.get("PYTHONPATH", "")
     ignore_eopf_warnings(env)
     # Load a single chunk at a time in the subprocess dask threaded scheduler, to bound its memory
     env.setdefault("DASK_NUM_WORKERS", CONVERSION_DASK_NUM_WORKERS)
 
     # The SAFE is staged in the temporary directory
-    log_worker_resources(job_id, tempfile.gettempdir())
+    log_worker_resources(job_id, tempfile.gettempdir(), role="Conversion runner")
 
     # The subprocess writes its result into this pipe, its output contains the logs.
     # NOTE: the result is read once the subprocess has finished: it must be smaller than the pipe buffer (64 KiB).
@@ -482,8 +505,9 @@ def convert_safe_to_zarr(cfg: dict, s3_env: dict[str, str] | None = None, job_id
                 # Close our copy of the write end, so the read returns at the subprocess exit
                 os.close(result_write)
                 result_write = -1
-                tail = forward_subprocess_output(proc, job_id)
-                returncode = proc.wait()
+                with conversion_sigterm(proc) if handle_sigterm else nullcontext():
+                    tail = forward_subprocess_output(proc, job_id)
+                    returncode = proc.wait()
         finally:
             if result_write >= 0:
                 os.close(result_write)
