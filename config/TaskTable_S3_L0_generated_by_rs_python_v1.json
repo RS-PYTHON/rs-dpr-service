@@ -56,9 +56,24 @@
                 }
             ],
             "output_products": [
-                {"name": "CADU_OLCI_INTERMEDIATE", "mandatory": false, "regex": "^olci$", "final_product": false},
-                {"name": "CADU_SLSTR_INTERMEDIATE", "mandatory": false, "regex": "^slstr$", "final_product": false},
-                {"name": "CADU_SRAL_INTERMEDIATE", "mandatory": false, "regex": "^sral$", "final_product": false}
+                {
+                    "name": "CADU_OLCI_INTERMEDIATE",
+                    "mandatory": false,
+                    "regex": "^olci$",
+                    "final_product": false
+                },
+                {
+                    "name": "CADU_SLSTR_INTERMEDIATE",
+                    "mandatory": false,
+                    "regex": "^slstr$",
+                    "final_product": false
+                },
+                {
+                    "name": "CADU_SRAL_INTERMEDIATE",
+                    "mandatory": false,
+                    "regex": "^sral$",
+                    "final_product": false
+                }
             ]
         },
         {
@@ -131,7 +146,12 @@
             ],
             "input_adfs": [],
             "output_products": [
-                {"name": "GRANULE_INTERMEDIATE", "mandatory": false, "regex": "^olci_efr(_g_1(_last)?)?$", "final_product": false}
+                {
+                    "name": "GRANULE_INTERMEDIATE",
+                    "mandatory": false,
+                    "regex": "^olci_efr(_g_1(_last)?)?$",
+                    "final_product": false
+                }
             ]
         },
         {
@@ -187,7 +207,12 @@
             ],
             "input_adfs": [],
             "output_products": [
-                {"name": "SORTING_INTERMEDIATE", "mandatory": false, "regex": "^olci_efr_g_1_last$", "final_product": false}
+                {
+                    "name": "SORTING_INTERMEDIATE",
+                    "mandatory": false,
+                    "regex": "^olci_efr_g_1_last$",
+                    "final_product": false
+                }
             ]
         },
         {
@@ -250,7 +275,14 @@
                 }
             ],
             "input_adfs": [],
-            "output_products": [{"name": "MANOEUVRING_INTERMEDIATE", "mandatory": false, "regex": ".*", "final_product": false}]
+            "output_products": [
+                {
+                    "name": "MANOEUVRING_INTERMEDIATE",
+                    "mandatory": false,
+                    "regex": ".*",
+                    "final_product": false
+                }
+            ]
         },
         {
             "name": "MetadataProcessing",
@@ -289,7 +321,12 @@
                 }
             ],
             "output_products": [
-                {"name": "METADATA_INTERMEDIATE", "mandatory": false, "regex": "^olci_efr_g_1_last$", "final_product": false}
+                {
+                    "name": "METADATA_INTERMEDIATE",
+                    "mandatory": false,
+                    "regex": "^olci_efr_g_1_last$",
+                    "final_product": false
+                }
             ]
         },
         {
@@ -318,7 +355,12 @@
             ],
             "input_adfs": [],
             "output_products": [
-                {"name": "FORMATTING_INTERMEDIATE", "mandatory": false, "regex": "^S03OLCL0(_.*)?$", "final_product": false}
+                {
+                    "name": "FORMATTING_INTERMEDIATE",
+                    "mandatory": false,
+                    "regex": "^S03OLCL0(_.*)?$",
+                    "final_product": false
+                }
             ]
         },
         {
@@ -617,7 +659,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -625,7 +668,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -633,7 +677,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -641,7 +686,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -649,7 +695,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -657,7 +704,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -665,7 +713,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -673,7 +722,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -681,7 +731,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -689,7 +740,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -697,7 +749,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -705,7 +758,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -713,7 +767,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -721,7 +776,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -729,7 +785,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "compute": true
                 }
             },
             {
@@ -737,31 +794,63 @@
                 "type": "folder",
                 "engine": "cpm_zarr"
             },
-            {"name": "CADU_SLSTR_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
-            {"name": "CADU_SRAL_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
+            {
+                "name": "CADU_SLSTR_INTERMEDIATE",
+                "type": "folder",
+                "engine": "cpm_zarr"
+            },
+            {
+                "name": "CADU_SRAL_INTERMEDIATE",
+                "type": "folder",
+                "engine": "cpm_zarr"
+            },
             {
                 "name": "APID_INTERMEDIATE",
                 "type": "folder",
                 "engine": "cpm_zarr",
-                "writer_params": {"align_chunks": true},
-                "reopen_params": {"chunks": null}
+                "writer_params": {
+                    "align_chunks": true
+                },
+                "reopen_params": {
+                    "chunks": null
+                }
             },
             {
                 "name": "GRANULE_INTERMEDIATE",
                 "type": "folder",
                 "engine": "cpm_zarr",
-                "reopen_params": {"chunks": null}
+                "reopen_params": {
+                    "chunks": null
+                }
             },
             {
                 "name": "SORTING_INTERMEDIATE",
                 "type": "folder",
                 "engine": "cpm_zarr",
-                "reopen_params": {"chunks": null}
+                "reopen_params": {
+                    "chunks": null
+                }
             },
-            {"name": "ISP_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
-            {"name": "MANOEUVRING_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
-            {"name": "METADATA_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"},
-            {"name": "FORMATTING_INTERMEDIATE", "type": "folder", "engine": "cpm_zarr"}
+            {
+                "name": "ISP_INTERMEDIATE",
+                "type": "folder",
+                "engine": "cpm_zarr"
+            },
+            {
+                "name": "MANOEUVRING_INTERMEDIATE",
+                "type": "folder",
+                "engine": "cpm_zarr"
+            },
+            {
+                "name": "METADATA_INTERMEDIATE",
+                "type": "folder",
+                "engine": "cpm_zarr"
+            },
+            {
+                "name": "FORMATTING_INTERMEDIATE",
+                "type": "folder",
+                "engine": "cpm_zarr"
+            }
         ]
     },
     "queries": [
@@ -1010,7 +1099,9 @@
                 {
                     "unit_name": "CADUProcessing",
                     "step_id": 1,
-                    "input_products": {"S3ACADUS": "pipeline_input"},
+                    "input_products": {
+                        "S3ACADUS": "pipeline_input"
+                    },
                     "output_products": {
                         "CADU_OLCI_INTERMEDIATE": "pipeline_internal",
                         "CADU_SLSTR_INTERMEDIATE": "pipeline_internal",
@@ -1033,51 +1124,83 @@
                         "slstr": "pipeline_store.CADU_SLSTR_INTERMEDIATE.slstr",
                         "sral": "pipeline_store.CADU_SRAL_INTERMEDIATE.sral"
                     },
-                    "output_products": {"APID_INTERMEDIATE": "pipeline_internal"}
+                    "output_products": {
+                        "APID_INTERMEDIATE": "pipeline_internal"
+                    }
                 },
                 {
                     "unit_name": "GranuleProcessing",
                     "step_id": 3,
-                    "input_products": {"products": "pipeline_store.APID_INTERMEDIATE.olci_efr"},
-                    "output_products": {"GRANULE_INTERMEDIATE": "pipeline_internal"}
+                    "input_products": {
+                        "products": "pipeline_store.APID_INTERMEDIATE.olci_efr"
+                    },
+                    "output_products": {
+                        "GRANULE_INTERMEDIATE": "pipeline_internal"
+                    }
                 },
                 {
                     "unit_name": "GranuleFormatting",
                     "step_id": 4,
-                    "input_products": {"products": "GranuleProcessing.3..*"},
+                    "input_products": {
+                        "products": "GranuleProcessing.3..*"
+                    },
                     "output_products": {},
-                    "parameters": {"pre_processed_granules": false}
+                    "parameters": {
+                        "pre_processed_granules": false
+                    }
                 },
                 {
                     "unit_name": "SpecificSorting",
                     "step_id": 5,
-                    "input_products": {"products": "pipeline_store.GRANULE_INTERMEDIATE.olci_efr_g_1_last"},
-                    "output_products": {"SORTING_INTERMEDIATE": "pipeline_internal"}
+                    "input_products": {
+                        "products": "pipeline_store.GRANULE_INTERMEDIATE.olci_efr_g_1_last"
+                    },
+                    "output_products": {
+                        "SORTING_INTERMEDIATE": "pipeline_internal"
+                    }
                 },
                 {
                     "unit_name": "CheckManoeuvring",
                     "step_id": 7,
-                    "input_products": {"products": "pipeline_store.SORTING_INTERMEDIATE.olci_efr_g_1_last"},
+                    "input_products": {
+                        "products": "pipeline_store.SORTING_INTERMEDIATE.olci_efr_g_1_last"
+                    },
                     "output_products": {}
                 },
                 {
                     "unit_name": "MetadataProcessing",
                     "step_id": 8,
-                    "input_products": {"products": "pipeline_store.SORTING_INTERMEDIATE.olci_efr_g_1_last"},
-                    "output_products": {"METADATA_INTERMEDIATE": "pipeline_internal"},
-                    "parameters": {"near_range": 0.0, "far_range": 0.001, "pairs_number": 12}
+                    "input_products": {
+                        "products": "pipeline_store.SORTING_INTERMEDIATE.olci_efr_g_1_last"
+                    },
+                    "output_products": {
+                        "METADATA_INTERMEDIATE": "pipeline_internal"
+                    },
+                    "parameters": {
+                        "near_range": 0.0,
+                        "far_range": 0.001,
+                        "pairs_number": 12
+                    }
                 },
                 {
                     "unit_name": "ProductFormatting",
                     "step_id": 9,
-                    "input_products": {"products": "pipeline_store.METADATA_INTERMEDIATE.olci_efr_g_1_last"},
-                    "output_products": {"FORMATTING_INTERMEDIATE": "pipeline_internal"}
+                    "input_products": {
+                        "products": "pipeline_store.METADATA_INTERMEDIATE.olci_efr_g_1_last"
+                    },
+                    "output_products": {
+                        "FORMATTING_INTERMEDIATE": "pipeline_internal"
+                    }
                 },
                 {
                     "unit_name": "MergeAndConsolidation",
                     "step_id": 10,
-                    "input_products": {"products": "pipeline_store.FORMATTING_INTERMEDIATE.S03OLCL0_1_last"},
-                    "output_products": {"S03OLCL0": "pipeline_output"}
+                    "input_products": {
+                        "products": "pipeline_store.FORMATTING_INTERMEDIATE.S03OLCL0_1_last"
+                    },
+                    "output_products": {
+                        "S03OLCL0": "pipeline_output"
+                    }
                 }
             ],
             "parameters": {

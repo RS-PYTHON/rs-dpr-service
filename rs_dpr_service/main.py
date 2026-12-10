@@ -246,6 +246,7 @@ def init_db(pause: int = 3, timeout: int | None = None) -> PostgreSQLManager:
 @asynccontextmanager
 async def app_lifespan(fastapi_app: FastAPI):
     """Lifespann app to be implemented with start up / stop logic"""
+    init_blockbuster()
     logger.info("Starting up the application...")
     # Create jobs table
     process_manager = init_db()
@@ -301,7 +302,7 @@ async def get_processes(request: Request):
                 "version": "1.0.0",
             },
         )
-    validate_response(request, processes)
+    await validate_response(request, processes)
     return JSONResponse(status_code=HTTP_200_OK, content=processes)
 
 
@@ -426,7 +427,7 @@ async def execute_process(request: Request, resource: str):  # pylint: disable=u
                 }
                 id_key = [status for status in status_dict if status in dpr_status][0]
                 formatted_job_data = format_job_data(app.state.process_manager.get_job(dpr_status[id_key]))
-                validate_response(request, formatted_job_data, HTTP_201_CREATED)
+                await validate_response(request, formatted_job_data, HTTP_201_CREATED)
                 span.set_status(StatusCode.OK, str(formatted_job_data))
                 return JSONResponse(status_code=HTTP_201_CREATED, content=formatted_job_data)
 
@@ -519,7 +520,7 @@ async def get_job_status_endpoint(request: Request, job_id=Annotated[str, Path(.
         return JSONResponse(status_code=HTTP_404_NOT_FOUND, content=f"Job with ID {job_id} not found")
 
     formatted_job_data = format_job_data(job)
-    validate_response(request, formatted_job_data)
+    await validate_response(request, formatted_job_data)
     return JSONResponse(status_code=HTTP_200_OK, content=formatted_job_data)
 
 
@@ -530,7 +531,7 @@ async def get_jobs_endpoint(request: Request):
     try:
         # Generate an output conform to OGC process specifications
         formatted_jobs_data = format_jobs_data(app.state.process_manager.get_jobs())
-        validate_response(request, formatted_jobs_data)
+        await validate_response(request, formatted_jobs_data)
         return JSONResponse(status_code=HTTP_200_OK, content=formatted_jobs_data)
     except Exception as e:  # pylint: disable=W0718
         # Handle exceptions and return an appropriate error message
@@ -558,7 +559,7 @@ async def delete_job_endpoint(request: Request, job_id=Annotated[str, Path(..., 
     # Create job response with a status message to confirm the job deletion
     job["message"] = f"Job {job_id} deleted successfully"
     formatted_job_data = format_job_data(job)
-    validate_response(request, formatted_job_data)
+    await validate_response(request, formatted_job_data)
     return JSONResponse(status_code=HTTP_200_OK, content=formatted_job_data)
 
 

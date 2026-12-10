@@ -167,8 +167,14 @@ def make_module_install_plugins(
             self.module_names = module_names
 
         async def start(self, scheduler):
-            """Install the zip on the scheduler."""
-            install(scheduler.local_directory, self.zip_filename, self.data, self.module_names)
+            """Install the zip on the scheduler, in a thread to not block its event loop with file I/O."""
+            await asyncio.to_thread(
+                install,
+                scheduler.local_directory,
+                self.zip_filename,
+                self.data,
+                self.module_names,
+            )
 
     class InstallModuleWorkerPlugin(WorkerPlugin):
         """Install the rs_dpr_service zip on a dask worker."""

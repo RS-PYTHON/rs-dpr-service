@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+from blockbuster import BlockBuster
 from distributed import Client, LocalCluster
 from opentelemetry.trace import StatusCode
 
@@ -287,13 +288,15 @@ def test_forwarded_log_handler_filters_the_records_of_the_other_jobs(mocker):
     assert [call.args[0].getMessage() for call in handle.call_args_list] == ["[JOB:job-1] mine", "worker log of no job"]
 
 
-def test_forwarded_logs_are_not_duplicated_with_concurrent_jobs():
+def test_forwarded_logs_are_not_duplicated_with_concurrent_jobs(blockbuster: BlockBuster):
     """
     Test the job logs are received once when several job clients are connected to the same dask cluster.
 
     All the clients subscribed to the forwarded logs receive the records of all the jobs: with the default handler,
     a record would be added N times to the job log stream of this rs-dpr-service instance.
     """
+    # Dask runs its scheduler in an event loop of a background thread, and does blocking calls in it
+    blockbuster.deactivate()
     job_log_handler = JobLogHandler()
     call_dask_logger = logging.getLogger("rs_dpr_service.dask.call_dask")
     call_dask_logger.addHandler(job_log_handler)

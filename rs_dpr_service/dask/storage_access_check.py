@@ -18,11 +18,12 @@ and ADFs and write its outputs and temporary files, on S3 and on the local disks
 
 The checks run where the processor runs: they see the disks mounted on the worker and the files of its image (e.g.
 the configuration files of the L0 processors), and access S3 with s3fs, like the processor: with the storage options
-of the payload, else the S3 credentials of the worker environment.
+of the payload (only those of s3fs), else the S3 credentials of the worker environment.
 
 This module is uploaded to the dask cluster: only import the standard library at the top of it.
 """
 
+import inspect
 import json
 import logging
 import os
@@ -51,6 +52,11 @@ WRITE_CHECK_KEY = ".rspy-write-check"
 
 # URL schemes of the disk paths
 DISK_SCHEMES = ("", "file")
+
+# ADFs that the processor generates when they don't exist yet, instead of reading them: the REFERENCE_DB of S1 ARD,
+# written in a new folder by the reference pipeline and read by the other pipelines. A missing one is checked for
+# writing.
+GENERATED_ADFS = ("REFERENCE_DB",)
 
 # (name used in the error messages, path, s3fs storage options)
 StoragePath = tuple[str, str, dict | None]
@@ -110,6 +116,26 @@ def _payload_paths(payload: dict, all_storage_options: list[dict]) -> tuple[list
     return checked(to_read), checked(to_write)
 
 
+def _s3_file_system(storage_options: dict | None):
+    """
+    Return the s3fs file system of the storage options of a product.
+
+    The storage options are given to the processor, which may use other libraries than s3fs to access S3, with their
+    own options: e.g. the obstore retry_config of the EOPF uploads. s3fs gives the options that it doesn't know to the
+    aiobotocore session, which rejects them, so only the parameters of s3fs.S3FileSystem are kept.
+    """
+    import s3fs  # pylint: disable=import-outside-toplevel
+
+    # Read the parameters from s3fs.core, as the tests mock s3fs.S3FileSystem
+    parameters = inspect.signature(s3fs.core.S3FileSystem.__init__).parameters
+    s3fs_options = {
+        key: value
+        for key, value in (storage_options or {}).items()
+        if key in parameters and parameters[key].kind is not inspect.Parameter.VAR_KEYWORD
+    }
+    return s3fs.S3FileSystem(**s3fs_options)
+
+
 def _scheme(path: str) -> str:
     return urlparse(path).scheme.lower()
 
@@ -131,7 +157,7 @@ def _error_code(error: OSError) -> str:
     return str(response.get("Error", {}).get("Code", ""))
 
 
-def _check_s3_read(fs, path: str) -> str | None:  # pylint: disable=too-many-return-statements
+def _check_s3_read(fs, path: str) -> tuple[str | None, bool]:  # pylint: disable=too-many-return-statements
     """
     Check that the object(s) of an S3 path can be read: the first object of its folder, else the object of its key.
 
@@ -139,7 +165,7 @@ def _check_s3_read(fs, path: str) -> str | None:  # pylint: disable=too-many-ret
     object of the key is read, else the metadata of the Zarr product.
 
     Returns:
-        The problem, or None if they can be read.
+        The problem, or None if they can be read, and whether the problem is that no object exists at the path.
     """
     bucket, key = _split_s3_path(path)
     key = key.rstrip("/")
@@ -149,9 +175,9 @@ def _check_s3_read(fs, path: str) -> str | None:  # pylint: disable=too-many-ret
         contents = fs.call_s3("list_objects_v2", Bucket=bucket, Prefix=f"{key}/", MaxKeys=1).get("Contents", [])
     except OSError as error:
         if _error_code(error) in MISSING_BUCKET_CODES:
-            return f"the bucket {bucket!r} doesn't exist"
+            return f"the bucket {bucket!r} doesn't exist", False
         if _error_code(error) not in FORBIDDEN_CODES:
-            return f"can't list the objects under {path!r}: {error}"
+            return f"can't list the objects under {path!r}: {error}", False
         listing_error = error
         contents = []
 
@@ -162,14 +188,14 @@ def _check_s3_read(fs, path: str) -> str | None:  # pylint: disable=too-many-ret
         try:
             # HeadObject needs the same permission as GetObject
             fs.call_s3("head_object", Bucket=bucket, Key=candidate)
-            return None
+            return None, False
         except OSError as error:
             if _error_code(error) not in MISSING_OBJECT_CODES:
-                return f"can't read {path!r}: {error}"
+                return f"can't read {path!r}: {error}", False
 
     if listing_error is not None:
-        return f"no object found at {path!r}, and the objects under it can't be listed: {listing_error}"
-    return f"no object found at {path!r}"
+        return f"no object found at {path!r}, and the objects under it can't be listed: {listing_error}", True
+    return f"no object found at {path!r}", True
 
 
 def _check_s3_write(fs, path: str) -> tuple[str | None, str | None]:
@@ -198,15 +224,20 @@ def _check_s3_write(fs, path: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _check_disk_read(path: str) -> str | None:
-    """Check that a file or folder of a disk can be read. Return the problem, or None if it can be read."""
+def _check_disk_read(path: str) -> tuple[str | None, bool]:
+    """
+    Check that a file or folder of a disk can be read.
+
+    Returns:
+        The problem, or None if it can be read, and whether the problem is that the path doesn't exist.
+    """
     if not os.path.exists(path):
-        return f"no file or folder found at {path!r}"
+        return f"no file or folder found at {path!r}", True
     # The content of a folder can be listed and read only with the execute permission
     mode = os.R_OK | os.X_OK if os.path.isdir(path) else os.R_OK
     if not os.access(path, mode):
-        return f"can't read {path!r}"
-    return None
+        return f"can't read {path!r}", False
+    return None, False
 
 
 def _check_disk_write(path: str) -> str | None:
@@ -232,7 +263,8 @@ def check_storage_access(payload: dict, all_storage_options: list[dict], job_id:
     Check that the processor can read its inputs and ADFs, and write its outputs and temporary files, on S3 and on
     the disks of the worker, so that an access problem fails the job before the processing and not after it.
 
-    The other paths (e.g. https URLs with secrets, such as the DEM) are not checked.
+    The other paths (e.g. https URLs with secrets, such as the DEM) are not checked. A missing ADF that the processor
+    generates (see GENERATED_ADFS) is checked for writing instead.
 
     Args:
         payload: Payload contents, with the paths and the storage options given to the processor.
@@ -242,8 +274,6 @@ def check_storage_access(payload: dict, all_storage_options: list[dict], job_id:
     Raises:
         RuntimeError: With all the access problems found.
     """
-    import s3fs  # pylint: disable=import-outside-toplevel
-
     to_read, to_write = _payload_paths(_expand_env_vars(payload), _expand_env_vars(all_storage_options))
     if not to_read and not to_write:
         return
@@ -256,15 +286,18 @@ def check_storage_access(payload: dict, all_storage_options: list[dict], job_id:
     for name, path, storage_options in to_read:
         if _scheme(path) == "s3":
             # NOTE: s3fs caches its instances, so they are shared by the products with the same storage options
-            problem = _check_s3_read(s3fs.S3FileSystem(**(storage_options or {})), path)
+            problem, missing = _check_s3_read(_s3_file_system(storage_options), path)
         else:
-            problem = _check_disk_read(_disk_path(path))
-        if problem:
+            problem, missing = _check_disk_read(_disk_path(path))
+        if missing and name in GENERATED_ADFS:
+            logger.info(f"[JOB:{job_id}] {name} doesn't exist yet, the processor generates it: check its write access")
+            to_write.append((name, path, storage_options))
+        elif problem:
             problems.append(f"{name}: {problem}")
     for name, path, storage_options in to_write:
         warning = None
         if _scheme(path) == "s3":
-            problem, warning = _check_s3_write(s3fs.S3FileSystem(**(storage_options or {})), path)
+            problem, warning = _check_s3_write(_s3_file_system(storage_options), path)
         else:
             problem = _check_disk_write(_disk_path(path))
         if problem:

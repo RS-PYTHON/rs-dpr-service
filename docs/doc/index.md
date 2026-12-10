@@ -2,7 +2,7 @@
 
 Running the **DPR processors** (Data PRocessors) is the main purpose of RS-Python. The DPR processors are the
 re-engineered Sentinel-1, Sentinel-2 and Sentinel-3 processors, written in Python by the
-[EOPF](https://eopf.copernicus.eu/) (Earth Observation Processing Framework) project of ESA, on top of the
+[EOPF](https://eof.esa.int/eopf/) (Earth Observation Processing Framework) project of ESA, on top of the
 [EOPF Core Python Modules (CPM)](https://cpm.pages.eopf.copernicus.eu/eopf-cpm/main/index.html)
 ([source code](https://gitlab.eopf.copernicus.eu/cpm/eopf-cpm)). They generate products in the
 [Zarr](https://zarr.dev/) format (see the [EOPF sample notebooks](https://github.com/EOPF-Sample-Service/eopf-sample-notebooks)).
@@ -362,6 +362,12 @@ EOPF CPM v3 format: their `io` section is split into `input`, `adfs` and `output
 `engine` (e.g. `cpm_zarr`, `cpm_safe`) and its `reader_params` or `writer_params`. They are all validated by the CI
 against the JSON schema [schemas/TaskTable.schema.json](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/schemas/TaskTable.schema.json),
 referenced by their `$schema` property.
+
+For `s1_l0`, set `pipeline: s1_l0_multi_step` to run CADU processing, APID filtering, and SAR, GPS and AIS
+processing as separate CPM units. The units pass intermediate products in memory; the SAR unit still handles
+all datatakes internally, without a list of datatake IDs in the task table. HKTM is passed through by the APID
+unit. Use the `S01GPSRAW`, `S01AISRAW` and `S01HKMRAW` output IDs in collection mappings for this pipeline.
+The existing `s1_l0_full` pipeline remains available.
 
 ## Deployment
 
