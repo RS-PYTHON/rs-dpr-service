@@ -46,6 +46,28 @@ from rs_dpr_service.utils.logging import EOPF_OUTPUT_LOG_ATTR
 from .conftest import get_cluster_info
 
 
+def test_lifespan_initializes_database_without_blocking(mocker, tmp_path):
+    """Initialize the database outside the event loop after activating BlockBuster."""
+    path = tmp_path / "database-config"
+    path.write_text("config", encoding="utf-8")
+    manager = mocker.Mock()
+    app = mocker.Mock()
+    init_blockbuster = mocker.patch.object(main_module, "init_blockbuster")
+
+    def init_database():
+        assert path.read_text(encoding="utf-8") == "config"
+        return manager
+
+    mocker.patch.object(main_module, "init_db", side_effect=init_database)
+
+    async def run():
+        async with main_module.app_lifespan(app):
+            assert app.state.process_manager is manager
+            init_blockbuster.assert_called_once_with()
+
+    asyncio.run(run())
+
+
 def job_record(identifier: str, status: str = "running") -> dict:
     """Create a database-shaped job payload for endpoint tests."""
     return {

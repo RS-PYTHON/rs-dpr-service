@@ -71,6 +71,7 @@ from rs_dpr_service.utils.middlewares import (
     HandleExceptionsMiddleware,
     HealthMiddleware,
 )
+from rs_dpr_service.utils.runtime_blockbuster import init_blockbuster
 
 # flake8: noqa: F401
 # DON'T REMOVE (needed for SQLAlchemy)
@@ -249,7 +250,7 @@ async def app_lifespan(fastapi_app: FastAPI):
     init_blockbuster()
     logger.info("Starting up the application...")
     # Create jobs table
-    process_manager = init_db()
+    process_manager = await asyncio.to_thread(init_db)
 
     fastapi_app.state.process_manager = process_manager
     # fastapi_app.state.db_table = db.table("jobs")

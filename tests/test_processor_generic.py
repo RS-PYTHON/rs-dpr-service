@@ -102,6 +102,23 @@ def test_get_tasktable_returns_dask_result_and_closes_client(mocker):
     assert result == {"tasktable": "value"}
 
 
+def test_get_tasktable_does_not_block_event_loop(mocker, tmp_path):
+    """Run the Dask connection and result retrieval outside the event loop."""
+    processor = GenericProcessor(db_process_manager=mocker.Mock(), cluster_info=get_cluster_info())
+    path = tmp_path / "tasktable"
+    path.write_text("tasktable", encoding="utf-8")
+    client = mocker.Mock()
+    client.submit.return_value.result.side_effect = lambda: path.read_text(encoding="utf-8")
+
+    def connect(_job_id):
+        path.read_text(encoding="utf-8")
+        return client
+
+    mocker.patch.object(processor.cluster_handler, "setup_dask_connection", side_effect=connect)
+    assert asyncio.run(processor.get_tasktable()) == "tasktable"
+    client.close.assert_called_once_with()
+
+
 def test_get_tasktable_returns_empty_dask_result(mocker):
     """Test get_tasktable() returns an empty Dask tasktable result unchanged."""
     fake_s3fs = types.ModuleType("s3fs")

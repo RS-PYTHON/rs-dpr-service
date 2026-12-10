@@ -396,6 +396,53 @@ For single-process IDE debugging, see [Local debugging with breakpoints](#local-
 The tutorial's `processes=False` override is applied directly to the prepared EOPF context; it is not currently
 exposed by `experimental_config.local_cluster` in API requests.
 
+## Detect blocking calls with BlockBuster
+
+rs-dpr-service is an asynchronous service (FastAPI, one event loop per process). A blocking call made from the event
+loop (file or network I/O, `time.sleep`, a synchronous database or HTTP client, waiting for a thread lock...) freezes
+**all** the requests of the service until it returns, including the health probes.
+[BlockBuster](https://github.com/cbornet/blockbuster) detects these calls: it patches blocking functions of the
+Python standard library and raises a `BlockingError` when one of them is called from a thread running an event loop.
+The same calls are allowed in other threads, for example in `asyncio.to_thread` or a synchronous endpoint.
+
+### Where it is enabled
+
+| Where | How | Code |
+|---|---|---|
+| Unit tests | The autouse `blockbuster` fixture (`blockbuster_ctx`) activates it during each test. | [tests/conftest.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/tests/conftest.py) |
+| Local mode ([rs-demo](https://github.com/RS-PYTHON/rs-demo)) and debug Docker images | The application lifespan activates it only if **`RSPY_LOCAL_MODE` and `INSTALLED_BLOCKBUSTER` are both true**. | [runtime_blockbuster.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/runtime_blockbuster.py) |
+| Demo tests of the CI | The rs-demo test script checks service logs for `BlockingError`. | [test-rs-demo.sh](https://github.com/RS-PYTHON/rs-demo/blob/develop/test-rs-demo.sh) |
+
+BlockBuster is a `debug` dependency group (also included in `dev`), not a production dependency. The debug Docker
+stage installs it from the pinned `requirements-debug.txt` exported by CI, and sets `INSTALLED_BLOCKBUSTER=true`.
+It is not imported or activated in production or when local mode is disabled.
+
+### The errors
+
+| Error | Meaning | What to do |
+|---|---|---|
+| `blockbuster.BlockingError: Blocking call to <function>` | The traceback identifies a blocking call from an event loop. | Fix the code as described below. |
+| `--- Logging error ---` followed by a `BlockingError` traceback | A logging handler caught a blocking error and printed it rather than raising it. | Check the traceback and call stack. |
+| An unexpected error without a `BlockingError` in the test output | The blocking error may have been caught and replaced. | Check captured logs and exception causes. |
+| `BlockingError` in a dependency's background event loop | The blocking call may be outside the service event loop, for example in Dask. | Allow the specific dependency call, or deactivate BlockBuster for a test using a real local cluster. |
+| `KeyError` from `checker.functions` | The requested function name does not exist. | Check the exact names in `checker.functions`. |
+
+### How to fix a blocking call
+
+Run blocking work in a thread using `asyncio.to_thread`, use an asynchronous library, or declare an endpoint with
+`def` so FastAPI runs it in a thread pool. For example, the static processor tasktables are read in a thread:
+
+```python
+async def _load_tasktable(filename: str) -> dict:
+    return await asyncio.to_thread(_read_tasktable, filename)
+```
+
+If a call cannot be fixed and is harmless, allow it explicitly for the function that makes it in
+[runtime_blockbuster.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/runtime_blockbuster.py),
+with a comment explaining why. Run the relevant tests and the
+[local mode](https://github.com/RS-PYTHON/rs-demo/blob/develop/docs/local-mode.md) demo tests, then search service logs
+for `BlockingError`.
+
 ## Integrate a new processor
 
 See [DPR processor integration](processor-integration.md).

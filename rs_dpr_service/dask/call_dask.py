@@ -16,6 +16,7 @@
 Tasktable retrieval and installation of its helper modules on Dask workers.
 """
 
+import asyncio
 import hashlib
 import importlib
 import logging

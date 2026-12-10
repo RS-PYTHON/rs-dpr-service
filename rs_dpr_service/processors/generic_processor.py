@@ -71,6 +71,10 @@ class GenericProcessor(BaseProcessor):
 
     async def get_tasktable(self):
         """Return the EOPF tasktable for a given module and class names"""
+        return await asyncio.to_thread(self._get_tasktable)
+
+    def _get_tasktable(self):
+        """Retrieve the tasktable without blocking the service event loop."""
         dask_client = self.cluster_handler.setup_dask_connection(self.job_logger.job_id)
 
         try:

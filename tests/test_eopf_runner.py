@@ -717,13 +717,15 @@ def test_init_fails_if_gateway_workers_do_not_start(init_context, mocker, timeou
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_storage_checks_execute_on_real_dask_workers(mocker, tmp_path, missing):
+def test_storage_checks_execute_on_real_dask_workers(mocker, tmp_path, missing, blockbuster):
     """Execute the packaged check as Dask tasks and propagate actual filesystem failures."""
     from distributed import (  # pylint: disable=import-outside-toplevel
         Client,
         LocalCluster,
     )
 
+    # Dask performs blocking calls in its own event loop.
+    blockbuster.deactivate()
     caller = _make_processor_caller(mocker)
     product = tmp_path / "input.txt"
     if not missing:
