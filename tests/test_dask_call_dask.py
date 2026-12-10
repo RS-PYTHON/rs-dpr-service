@@ -18,7 +18,6 @@ import ast
 import asyncio
 import importlib
 import io
-import json
 import os
 import pickle  # nosec B403 # only used to check that a plugin built by this test is picklable
 import re
@@ -58,18 +57,6 @@ def _make_tasktable_caller(mocker):
     )
 
 
-def test_get_ip_address_resolves_hostname(mocker):
-    """Test get_ip_address() resolves the current hostname."""
-    mocker.patch("rs_dpr_service.dask.call_dask.socket.gethostname", return_value="worker-host")
-    gethostbyname = mocker.patch(
-        "rs_dpr_service.dask.call_dask.socket.gethostbyname",
-        return_value="10.0.0.5",
-    )
-
-    assert call_dask.get_ip_address() == "10.0.0.5"
-    gethostbyname.assert_called_once_with("worker-host")
-
-
 def test_build_module_zip_is_deterministic():
     """Test build_module_zip() names the zip after its content, which only depends on the source code."""
     zip_filename, data = call_dask.build_module_zip()
@@ -79,8 +66,9 @@ def test_build_module_zip_is_deterministic():
     # The uploaded archive must contain the worker-side code used later by Dask tasks.
     with zipfile.ZipFile(io.BytesIO(data)) as zipped:
         assert "rs_dpr_service/dask/call_dask.py" in zipped.namelist()
-        assert "rs_dpr_service/safe_to_zarr.py" in zipped.namelist()
         assert "rs_dpr_service/utils/settings.py" in zipped.namelist()
+        assert "rs_dpr_service/safe_to_zarr.py" not in zipped.namelist()
+        assert "rs_dpr_service/s1_slc_s1ard_format.py" not in zipped.namelist()
 
 
 def _imported_project_modules(source: str, package_name: str, root: Path) -> set[str]:
@@ -299,144 +287,6 @@ def test_module_install_plugins(monkeypatch, tmp_path, plugin_kind):
     assert sys.path.count(str(zip_path)) == 1
 
 
-@pytest.fixture(name="conversion_zip")
-def fixture_conversion_zip(monkeypatch, tmp_path):
-    """Fake the uploaded worker zip that convert_safe_to_zarr() derives from call_dask.__file__."""
-    zip_path = tmp_path / "rs_dpr_service.zip"
-    zip_path.write_text("fake zip content", encoding="utf-8")
-    monkeypatch.setattr(
-        call_dask,
-        "__file__",
-        str(zip_path / "rs_dpr_service" / "dask" / "call_dask.py"),
-    )
-    return zip_path
-
-
-def _mock_conversion_subprocess(mocker, lines: list[str], returncode: int = 0, result: str | None = None):
-    """Mock the conversion subprocess: it outputs the given lines, writes the result pipe, exits with returncode."""
-    fake_proc = _fake_subprocess(mocker, lines, returncode)
-
-    def popen(cmd, **kwargs):
-        # The result is written into the inherited write end of the result pipe
-        assert kwargs["pass_fds"] == (int(cmd[4]),)
-        if result is not None:
-            os.write(int(cmd[4]), result.encode())
-        return fake_proc
-
-    mocker.patch("rs_dpr_service.dask.call_dask.log_worker_resources")
-    return mocker.patch("rs_dpr_service.dask.call_dask.subprocess.Popen", side_effect=popen)
-
-
-def test_convert_safe_to_zarr_runs_safe_to_zarr_module(mocker, monkeypatch, conversion_zip):
-    """Test convert_safe_to_zarr() calls the safe_to_zarr module from the uploaded worker zip."""
-    popen = _mock_conversion_subprocess(mocker, ["eopf log line\n"], result='{"message": "Conversion finished"}\n')
-    logger_info = mocker.patch("rs_dpr_service.dask.call_dask.logger.info")
-    cfg = {"safe_uri": "s3://bucket/input.SAFE", "zarr_uri": "s3://bucket/output.zarr"}
-
-    # The S3 credentials are not in the dask worker environment
-    for key in call_dask.S3_ENV_VARS:
-        monkeypatch.delenv(key, raising=False)
-    s3_env = {key: f"{key.lower()}-value" for key in call_dask.S3_ENV_VARS}
-
-    result = call_dask.convert_safe_to_zarr(cfg, s3_env, "job-1")
-
-    # The result is read from the result pipe, not from the subprocess output
-    assert result == '{"message": "Conversion finished"}'
-    popen.assert_called_once()
-    command = popen.call_args.args[0]
-    env = popen.call_args.kwargs["env"]
-    assert command[:3] == [call_dask.sys.executable, "-m", "rs_dpr_service.safe_to_zarr"]
-    assert json.loads(command[3]) == cfg
-    assert env["PYTHONPATH"].split(os.pathsep)[0] == str(conversion_zip)
-    # The S3 credentials of the calling service are passed to the conversion subprocess
-    assert {key: env[key] for key in call_dask.S3_ENV_VARS} == s3_env
-    # The EOPF SyntaxWarning spam is hidden
-    assert runtime.EOPF_IGNORED_WARNINGS in env["PYTHONWARNINGS"].split(",")
-    # The output (stdout and stderr) is forwarded live to the job log stream
-    assert popen.call_args.kwargs["stderr"] == call_dask.subprocess.STDOUT
-    logger_info.assert_any_call("[JOB:job-1] eopf log line", extra={call_dask.EOPF_OUTPUT_LOG_ATTR: True})
-
-
-def test_convert_safe_to_zarr_runs_from_packaged_sources(mocker):
-    """The Job can run the packaged converter without an uploaded ZIP."""
-    popen = _mock_conversion_subprocess(mocker, [], result='{"message": "Conversion finished"}')
-
-    call_dask.convert_safe_to_zarr({"safe_uri": "input.SAFE"}, handle_sigterm=True)
-
-    assert popen.call_args.kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(
-        Path(call_dask.__file__).resolve().parents[2],
-    )
-
-
-@pytest.mark.parametrize(
-    "worker_value, expected",
-    [(None, call_dask.CONVERSION_DASK_NUM_WORKERS), ("4", "4")],
-    ids=["default", "set-in-the-worker-env"],
-)
-@pytest.mark.usefixtures("conversion_zip")
-def test_convert_safe_to_zarr_limits_the_subprocess_dask_threads(mocker, monkeypatch, worker_value, expected):
-    """Test convert_safe_to_zarr() runs the dask scheduler of EOPF with a single thread, unless the worker sets it."""
-    popen = _mock_conversion_subprocess(mocker, [], result='{"message": "Conversion finished"}\n')
-    if worker_value is None:
-        monkeypatch.delenv("DASK_NUM_WORKERS", raising=False)
-    else:
-        monkeypatch.setenv("DASK_NUM_WORKERS", worker_value)
-
-    call_dask.convert_safe_to_zarr({"safe_uri": "s3://bucket/input.SAFE", "zarr_uri": "s3://bucket/output.zarr"})
-
-    assert popen.call_args.kwargs["env"]["DASK_NUM_WORKERS"] == expected
-
-
-def test_convert_safe_to_zarr_raises_when_uploaded_zip_is_missing(monkeypatch, tmp_path):
-    """Test convert_safe_to_zarr() fails clearly when the worker zip cannot be found."""
-    zip_path = tmp_path / "missing_rs_dpr_service.zip"
-    # Point __file__ inside a non-existing uploaded zip to cover the early validation error.
-    monkeypatch.setattr(
-        call_dask,
-        "__file__",
-        str(zip_path / "rs_dpr_service" / "dask" / "call_dask.py"),
-    )
-
-    with pytest.raises(RuntimeError, match="Cannot locate rs_dpr_service.zip"):
-        call_dask.convert_safe_to_zarr({"safe_uri": "input.SAFE"})
-
-
-@pytest.mark.parametrize(
-    "returncode, expected",
-    [
-        (1, "Conversion failed: exit code 1. Last 2 output lines:\nTraceback...\nConversion failed safe_to_zarr: boom"),
-        (
-            -9,
-            "Conversion failed: killed by SIGKILL (exit code -9): probably out of memory",
-        ),
-    ],
-)
-def test_convert_safe_to_zarr_raises_when_subprocess_fails(mocker, conversion_zip, returncode, expected):
-    """Test convert_safe_to_zarr() explains the exit code and repeats the last output lines on failure."""
-    assert conversion_zip.is_file()
-    _mock_conversion_subprocess(
-        mocker,
-        ["Traceback...\n", "Conversion failed safe_to_zarr: boom\n"],
-        returncode=returncode,
-    )
-    mocker.patch("rs_dpr_service.dask.call_dask.logger.info")
-
-    with pytest.raises(RuntimeError) as error:
-        call_dask.convert_safe_to_zarr({"safe_uri": "input.SAFE"})
-    assert str(error.value).startswith(expected)
-    assert str(error.value).endswith("Conversion failed safe_to_zarr: boom")
-
-
-def test_convert_safe_to_zarr_raises_when_no_result_is_written(mocker, conversion_zip):
-    """Test convert_safe_to_zarr() fails when the subprocess succeeds without writing its result."""
-    assert conversion_zip.is_file()
-    _mock_conversion_subprocess(mocker, [], returncode=0, result=None)
-    mocker.patch("rs_dpr_service.dask.call_dask.logger.info")
-
-    with pytest.raises(RuntimeError, match="Conversion failed: no result written. No output."):
-        call_dask.convert_safe_to_zarr({"safe_uri": "input.SAFE"})
-
-
 def test_tasktable_caller_returns_imported_processor_tasktable(mocker):
     """Load a processor class and return its tasktable."""
     caller = _make_tasktable_caller(mocker)
@@ -557,74 +407,6 @@ def test_tasktable_caller_propagates_environment_and_aws_settings(mocker, monkey
     assert "UNRELATED_SETTING" not in os.environ
 
 
-# ---- _launch_eopf_subprocess / forward_subprocess_output / _flush_log_batch ----
-
-
-def _fake_subprocess(mocker, lines: list[str], returncode: int = 0):
-    """Build a fake Popen context manager yielding the given stdout lines then EOF.
-
-    select.select() is patched to always report data ready immediately, so these lines land in
-    the batch back-to-back without any real wait: only the _LOG_BATCH_SIZE threshold, not the
-    time-based flush, is under test here.
-    """
-    fake_stdout = mocker.Mock()
-    fake_stdout.readline.side_effect = [*lines, ""]
-    always_ready: tuple[list, list, list] = ([fake_stdout], [], [])
-    mocker.patch("rs_dpr_service.dask.call_dask.select.select", return_value=always_ready)
-
-    fake_proc = mocker.MagicMock()
-    fake_proc.__enter__.return_value = fake_proc
-    fake_proc.__exit__.return_value = False
-    fake_proc.stdout = fake_stdout
-    fake_proc.pid = 1234
-    fake_proc.returncode = returncode
-    fake_proc.wait.return_value = returncode
-    return fake_proc
-
-
-def test_should_flush_log_batch_returns_false_for_an_empty_batch(mocker):
-    """Test _should_flush_log_batch() never flushes an empty batch, even long after the interval."""
-    mocker.patch("rs_dpr_service.dask.call_dask.time.monotonic", return_value=1000.0)
-
-    assert not call_dask._should_flush_log_batch([], last_flush=0.0)  # pylint: disable=protected-access
-
-
-def test_should_flush_log_batch_returns_true_when_the_batch_is_full(mocker):
-    """Test _should_flush_log_batch() flushes as soon as the batch reaches its size limit."""
-    batch_size = call_dask.LOG_BATCH_SIZE
-    mocker.patch("rs_dpr_service.dask.call_dask.time.monotonic", return_value=0.0)
-    full_batch = ["line"] * batch_size
-
-    assert call_dask._should_flush_log_batch(full_batch, last_flush=0.0)  # pylint: disable=protected-access
-
-
-def test_should_flush_log_batch_returns_false_before_the_interval_elapses(mocker):
-    """Test _should_flush_log_batch() waits for the interval before flushing a partial batch."""
-    interval = call_dask.LOG_BATCH_INTERVAL_SECONDS
-    mocker.patch("rs_dpr_service.dask.call_dask.time.monotonic", return_value=interval - 0.1)
-
-    assert not call_dask._should_flush_log_batch(["line"], last_flush=0.0)  # pylint: disable=protected-access
-
-
-def test_should_flush_log_batch_returns_true_after_the_interval_elapses(mocker):
-    """Test _should_flush_log_batch() flushes a partial batch once it has been idle long enough."""
-    interval = call_dask.LOG_BATCH_INTERVAL_SECONDS
-    mocker.patch("rs_dpr_service.dask.call_dask.time.monotonic", return_value=interval)
-
-    assert call_dask._should_flush_log_batch(["line"], last_flush=0.0)  # pylint: disable=protected-access
-
-
-def test_forward_subprocess_output_returns_the_last_lines(mocker):
-    """Test forward_subprocess_output() returns only the LOG_TAIL_SIZE last non-empty lines."""
-    lines = [f"line {i}\n" for i in range(call_dask.LOG_TAIL_SIZE + 5)] + ["\n"]
-    fake_proc = _fake_subprocess(mocker, lines)
-    mocker.patch("rs_dpr_service.dask.call_dask.logger.info")
-
-    tail = call_dask.forward_subprocess_output(fake_proc, "job-1")
-
-    assert list(tail) == [f"line {i}" for i in range(5, call_dask.LOG_TAIL_SIZE + 5)]
-
-
 @pytest.mark.parametrize(
     "returncode, expected",
     [
@@ -639,13 +421,7 @@ def test_forward_subprocess_output_returns_the_last_lines(mocker):
 )
 def test_describe_exit_code(returncode, expected):
     """Test describe_exit_code() explains the subprocess deaths by signal."""
-    assert call_dask.describe_exit_code(returncode).startswith(expected)
-
-
-def test_format_output_tail():
-    """Test format_output_tail() formats the last output lines appended to the error messages."""
-    assert call_dask.format_output_tail([]) == " No output."
-    assert call_dask.format_output_tail(["a", "b"]) == " Last 2 output lines:\na\nb"
+    assert runtime.describe_exit_code(returncode).startswith(expected)
 
 
 @pytest.mark.parametrize(
@@ -669,36 +445,7 @@ def test_get_memory_limit_reads_the_cgroup_files(monkeypatch, tmp_path, files, e
         (str(tmp_path / "memory.max"), str(tmp_path / "memory.limit_in_bytes")),
     )
 
-    assert call_dask.get_memory_limit() == expected
-
-
-def test_log_worker_resources_logs_memory_and_disk(mocker, tmp_path):
-    """Test log_worker_resources() logs the worker memory limit and free disk space."""
-    mocker.patch("rs_dpr_service.dask.call_dask.get_memory_limit", return_value=8 * 1024**3)
-    mocker.patch("rs_dpr_service.dask.call_dask.get_ip_address", return_value="10.0.0.1")
-    mocker.patch(
-        "rs_dpr_service.dask.call_dask.shutil.disk_usage",
-        return_value=SimpleNamespace(free=20 * 1024**3, total=100 * 1024**3),
-    )
-    logger_info = mocker.patch("rs_dpr_service.dask.call_dask.logger.info")
-
-    call_dask.log_worker_resources("job-1", str(tmp_path))
-
-    logger_info.assert_called_once_with(
-        f"[JOB:job-1] Dask worker '10.0.0.1' resources: container memory limit: 8.0 GiB, "
-        f"free disk space in {str(tmp_path)!r}: 20.0 GiB / 100.0 GiB",
-    )
-
-
-def test_log_worker_resources_never_fails(mocker, tmp_path):
-    """Test log_worker_resources() only logs a debug message when the resources cannot be read."""
-    mocker.patch("rs_dpr_service.dask.call_dask.get_memory_limit", return_value=None)
-    mocker.patch("rs_dpr_service.dask.call_dask.shutil.disk_usage", side_effect=OSError("no disk"))
-    logger_debug = mocker.patch("rs_dpr_service.dask.call_dask.logger.debug")
-
-    call_dask.log_worker_resources("job-1", str(tmp_path))
-
-    logger_debug.assert_called_once_with("[JOB:job-1] Cannot read the dask worker resources: no disk")
+    assert runtime.get_memory_limit() == expected
 
 
 @pytest.mark.parametrize(
@@ -713,7 +460,7 @@ def test_ignore_eopf_warnings_keeps_the_existing_warning_filters(initial, expect
     """Test ignore_eopf_warnings() adds its filter after the existing PYTHONWARNINGS ones."""
     env = {} if initial is None else {"PYTHONWARNINGS": initial}
 
-    assert call_dask.ignore_eopf_warnings(env) is env
+    assert runtime.ignore_eopf_warnings(env) is env
     assert env["PYTHONWARNINGS"] == expected
 
 
@@ -732,7 +479,7 @@ def test_ignore_eopf_warnings_hides_only_the_escape_sequence_warnings(tmp_path):
         "warnings.warn('other warning', UserWarning)\n",
         encoding="utf-8",
     )
-    env = call_dask.ignore_eopf_warnings({"PYTHONWARNINGS": "default"})
+    env = runtime.ignore_eopf_warnings({"PYTHONWARNINGS": "default"})
 
     result = subprocess.run(  # nosec B603 # runs this python interpreter on a script written by this test
         [sys.executable, str(script)],  # not -I: it would ignore PYTHONWARNINGS
@@ -748,39 +495,10 @@ def test_ignore_eopf_warnings_hides_only_the_escape_sequence_warnings(tmp_path):
 
 def test_format_bytes():
     """Test format_bytes() returns human readable sizes."""
-    assert call_dask.format_bytes(512) == "512.0 B"
-    assert call_dask.format_bytes(1536) == "1.5 KiB"
-    assert call_dask.format_bytes(9160613174) == "8.5 GiB"
-    assert call_dask.format_bytes(3 * 1024**4) == "3.0 TiB"
-
-
-def test_flush_log_batch_logs_joined_lines_and_clears_the_buffer(mocker):
-    """Test _flush_log_batch() emits one logger call for the whole batch, then empties it."""
-    logger_info = mocker.patch("rs_dpr_service.dask.call_dask.logger.info")
-    batch = ["first line", "second line"]
-
-    call_dask._flush_log_batch("job-1", batch)  # pylint: disable=protected-access
-
-    logger_info.assert_called_once_with(
-        "[JOB:job-1] first line\nsecond line",
-        extra={call_dask.EOPF_OUTPUT_LOG_ATTR: True},
-    )
-    assert not batch
-
-
-def test_flush_log_batch_does_nothing_for_an_empty_batch(mocker):
-    """Test _flush_log_batch() is a no-op when there is nothing buffered."""
-    logger_info = mocker.patch("rs_dpr_service.dask.call_dask.logger.info")
-
-    call_dask._flush_log_batch("job-1", [])  # pylint: disable=protected-access
-
-    logger_info.assert_not_called()
-
-
-# ---- handle_local_product ----
-
-
-# ---- _collect_storage_options ----
+    assert runtime.format_bytes(512) == "512.0 B"
+    assert runtime.format_bytes(1536) == "1.5 KiB"
+    assert runtime.format_bytes(9160613174) == "8.5 GiB"
+    assert runtime.format_bytes(3 * 1024**4) == "3.0 TiB"
 
 
 # ---- write_secret_conf_files ----

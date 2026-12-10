@@ -87,7 +87,6 @@ def test_get_tasktable_returns_dask_result_and_closes_client(mocker):
 
     # Branch under test: setup succeeds, submit succeeds, result() is returned unchanged.
     mocker.patch("rs_dpr_service.processors.generic_processor.trace.get_current_span", return_value=current_span)
-    mocker.patch("rs_dpr_service.dask.call_dask.get_ip_address", return_value="127.0.0.1")
     setup_dask_connection = mocker.patch.object(
         processor.cluster_handler,
         "setup_dask_connection",
@@ -126,7 +125,6 @@ def test_get_tasktable_returns_empty_dask_result(mocker):
 
     # Branch under test: an empty Dask result is returned unchanged.
     mocker.patch("rs_dpr_service.processors.generic_processor.trace.get_current_span", return_value=current_span)
-    mocker.patch("rs_dpr_service.dask.call_dask.get_ip_address", return_value="127.0.0.1")
     setup_dask_connection = mocker.patch.object(
         processor.cluster_handler,
         "setup_dask_connection",
@@ -166,7 +164,6 @@ def test_get_tasktable_reraises_when_dask_tasktable_retrieval_fails(mocker):
     # Branch under test: result() raises, logger.exception() runs, and finally closes the client.
     logger_exception = mocker.patch("rs_dpr_service.processors.generic_processor.logger.exception")
     mocker.patch("rs_dpr_service.processors.generic_processor.trace.get_current_span", return_value=current_span)
-    mocker.patch("rs_dpr_service.dask.call_dask.get_ip_address", return_value="127.0.0.1")
     setup_dask_connection = mocker.patch.object(
         processor.cluster_handler,
         "setup_dask_connection",

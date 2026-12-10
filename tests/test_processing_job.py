@@ -146,15 +146,6 @@ def test_local_runner_env_uses_local_auth_without_exposing_credentials(monkeypat
     assert "LOCAL_DASK_PASSWORD" not in env
 
 
-def test_local_mode_uses_kubernetes_jobs_by_default(monkeypatch):
-    """Use Jobs in both modes, regardless of the retired switch."""
-    monkeypatch.delenv("DPR_PROCESSING_IN_KUBERNETES_JOB", raising=False)
-    monkeypatch.setattr("rs_dpr_service.processors.generic_processor.LOCAL_MODE", True)
-    assert GenericProcessor.runs_in_kubernetes_job()
-    monkeypatch.setenv("DPR_PROCESSING_IN_KUBERNETES_JOB", "false")
-    assert GenericProcessor.runs_in_kubernetes_job()
-
-
 def test_conversion_manifest_uses_cpm_entrypoint_and_preserves_resources():
     """Reuse the template, credentials and scheduling with a conversion command."""
     data = {"input_safe_path": "s3://input/product.SAFE", "output_zarr_dir_path": "s3://out/zarr", "zarr_format": 3}

@@ -67,7 +67,6 @@ def test_runner_imports_from_image_subset_without_service(tmp_path):
         "runner/eopf_runner.py",
         "runner/conversion_runner.py",
         "dask/__init__.py",
-        "dask/call_dask.py",
         "dask/storage_access_check.py",
         "safe_to_zarr.py",
         "s1_slc_s1ard_format.py",

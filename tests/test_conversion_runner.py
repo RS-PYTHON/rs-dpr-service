@@ -65,7 +65,6 @@ def test_main_persists_exact_conversion_result(mocker, monkeypatch, zarr_format)
             "zarr_format": int(zarr_format or "2"),
         },
         job_id="conversion-test",
-        handle_sigterm=True,
     )
     assert conversion_runner.RESULT_PATH.read_text(encoding="utf-8") == result
 
@@ -115,22 +114,27 @@ def test_main_propagates_conversion_failure(mocker):
     assert not conversion_runner.RESULT_PATH.exists()
 
 
-@pytest.mark.parametrize("outcome", ["success", "failure", "sigterm"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "sigterm", "sigterm-clean", "oversize"])
 def test_standalone_conversion_subprocess_lifecycle(tmp_path, outcome):
     """Exercise result transport, errors and cancellation through a real child process."""
     fake_eopf = tmp_path / "eopf"
     (fake_eopf / "store").mkdir(parents=True)
-    (fake_eopf / "__init__.py").write_text('__version__ = "test"\n', encoding="utf-8")
+    (fake_eopf / "__init__.py").write_text(
+        '__version__ = "test" if __import__("os").environ["TEST_OUTCOME"] != "oversize" else "x" * 100000\n',
+        encoding="utf-8",
+    )
     (fake_eopf / "store" / "__init__.py").touch()
     ready = tmp_path / "child-pid"
     (fake_eopf / "store" / "convert.py").write_text(
-        "import os, time\nfrom pathlib import Path\n"
+        "import os, signal, sys, time\nfrom pathlib import Path\n"
         "def convert(*args, **kwargs):\n"
         "    assert kwargs['stage_source'] and kwargs['stage_target']\n"
         "    assert kwargs['target_store_kwargs']['zarr_format'] == 3\n"
         "    assert os.environ['DASK_NUM_WORKERS'] == '1'\n"
+        "    if os.environ['TEST_OUTCOME'] == 'sigterm-clean':\n"
+        "        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
         f"    Path({str(ready)!r}).write_text(str(os.getpid()))\n"
-        "    if os.environ['TEST_OUTCOME'] == 'sigterm':\n        time.sleep(60)\n"
+        "    if os.environ['TEST_OUTCOME'] in ('sigterm', 'sigterm-clean'):\n        time.sleep(60)\n"
         "    elif os.environ['TEST_OUTCOME'] == 'failure':\n        raise RuntimeError('converter error')\n",
         encoding="utf-8",
     )
@@ -163,7 +167,7 @@ def test_standalone_conversion_subprocess_lifecycle(tmp_path, outcome):
         text=True,
     ) as proc:
         try:
-            if outcome == "sigterm":
+            if outcome in ("sigterm", "sigterm-clean"):
                 deadline = time.monotonic() + 30
                 while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.05)
@@ -180,10 +184,65 @@ def test_standalone_conversion_subprocess_lifecycle(tmp_path, outcome):
                 }
             else:
                 assert proc.returncode != 0
-                assert ("killed by SIGTERM" if outcome == "sigterm" else "converter error") in output
+                expected = (
+                    "cancelled by the user"
+                    if outcome.startswith("sigterm")
+                    else "4096 bytes" if outcome == "oversize" else "converter error"
+                )
+                assert expected in output
                 assert not result_path.exists()
             assert not Path(f"/proc/{ready.read_text(encoding='utf-8')}").exists()
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("configured", [None, "4"])
+def test_conversion_thread_default_and_missing_result(mocker, monkeypatch, configured):
+    """Keep deployment overrides and fail when the converter writes no result."""
+    if configured is None:
+        monkeypatch.delenv("DASK_NUM_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("DASK_NUM_WORKERS", configured)
+    proc = mocker.MagicMock()
+    proc.__enter__.return_value = proc
+    proc.stdout = []
+    proc.wait.return_value = 0
+    popen = mocker.patch.object(conversion_runner.subprocess, "Popen", return_value=proc)
+    mocker.patch.object(conversion_runner, "log_driver_resources")
+    with pytest.raises(RuntimeError, match="no result written"):
+        conversion_runner.convert_safe_to_zarr({"safe_uri": "input.SAFE"}, "job-1")
+    assert popen.call_args.kwargs["env"]["DASK_NUM_WORKERS"] == (configured or "1")
+
+
+def test_conversion_handles_result_larger_than_pipe_capacity(mocker):
+    """A large child result reaches the runner instead of blocking on an unread pipe."""
+    proc = mocker.MagicMock()
+    proc.__enter__.return_value = proc
+    proc.stdout = []
+    proc.wait.return_value = 0
+    large_result = "x" * 100_000
+
+    def popen(cmd, **_kwargs):
+        os.write(int(cmd[-1]), large_result.encode())
+        return proc
+
+    mocker.patch.object(conversion_runner.subprocess, "Popen", side_effect=popen)
+    mocker.patch.object(conversion_runner, "log_driver_resources")
+    assert conversion_runner.convert_safe_to_zarr({"safe_uri": "input.SAFE"}, "job-1") == large_result
+
+
+def test_conversion_reports_subprocess_exit_and_output(mocker):
+    """Keep signal diagnostics and the subprocess output tail on failure."""
+    proc = mocker.MagicMock()
+    proc.__enter__.return_value = proc
+    proc.stdout = ["conversion started\n", "worker failure\n"]
+    proc.wait.return_value = -9
+    mocker.patch.object(conversion_runner.subprocess, "Popen", return_value=proc)
+    mocker.patch.object(conversion_runner, "log_driver_resources")
+
+    with pytest.raises(RuntimeError, match="probably out of memory") as error:
+        conversion_runner.convert_safe_to_zarr({"safe_uri": "input.SAFE"}, "job-1")
+
+    assert str(error.value).endswith("conversion started\nworker failure")
