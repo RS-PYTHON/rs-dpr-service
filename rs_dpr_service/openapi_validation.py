@@ -14,6 +14,7 @@
 
 """Openapi_core methods for OGC validation of the endpoints"""
 
+import asyncio
 import json
 import os
 import os.path as osp
@@ -51,19 +52,18 @@ async def validate_request(request: Request) -> dict[Any, Any]:
         (dict) dictionary corresponding to the valid body
 
     """
-    if not os.path.isfile(PATH_TO_YAML_OPENAPI):
-        raise FileNotFoundError(f"The following file path was not found: {PATH_TO_YAML_OPENAPI}")
     try:
         body = await request.body()
         openapi_request = StarletteOpenAPIRequest(request, body)
-        OPENAPI.validate_request(openapi_request)
+        # The validation lazily reads the referenced schema files: don't block the event loop
+        await asyncio.to_thread(OPENAPI.validate_request, openapi_request)
         return json.loads(body) if body else None  # type: ignore
     except Exception as e:
         # Handle exceptions and return an appropriate error message
         raise HTTPException(status_code=HTTP_400_BAD_REQUEST, detail=f"Request body validation failed: {e}") from e
 
 
-def validate_response(request: Request, data: dict, status_code=HTTP_200_OK):
+async def validate_response(request: Request, data: dict, status_code=HTTP_200_OK):
     """
     Validate an endpoint response according to the ogc specifications
     (described as yaml schemas) - Raises an exception if the response
@@ -76,4 +76,5 @@ def validate_response(request: Request, data: dict, status_code=HTTP_200_OK):
     json_response = JSONResponse(status_code=status_code, content=data)
     openapi_request = StarletteOpenAPIRequest(request)
     openapi_response = StarletteOpenAPIResponse(json_response)
-    OPENAPI.validate_response(openapi_request, openapi_response)
+    # The validation lazily reads the referenced schema files: don't block the event loop
+    await asyncio.to_thread(OPENAPI.validate_response, openapi_request, openapi_response)

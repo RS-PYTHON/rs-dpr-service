@@ -172,6 +172,101 @@
                     "regex": "^S01SN[1-6]ANC($|_.*)"
                 }
             ]
+        },
+        {
+            "name": "CADUProcessing",
+            "module": "l0.cadu_processing.cadu_processing_unit",
+            "processing_unit": "CADUProcessingUnit",
+            "resources_min": {
+                "dask": {"worker_cpu": 4, "worker_ram": "58GB", "worker_thread_count": 1, "worker_count": 1},
+                "disk": {"size_per_worker": "50GB"}
+            },
+            "input_products": [{"name": "S1CADUS", "mandatory": true, "regex": "CADUs"}],
+            "input_adfs": [
+                {"name": "osf", "mandatory": false},
+                {"name": "fro", "mandatory": false},
+                {"name": "fpo", "mandatory": false}
+            ]
+        },
+        {
+            "name": "APIDFiltering",
+            "module": "l0.s1.apid_filtering_unit",
+            "processing_unit": "APIDFilteringProcessingUnit",
+            "resources_min": {
+                "dask": {"worker_cpu": 4, "worker_ram": "58GB", "worker_thread_count": 1, "worker_count": 1},
+                "disk": {"size_per_worker": "50GB"}
+            },
+            "input_products": [
+                {"name": "sar", "mandatory": false},
+                {"name": "gps", "mandatory": false},
+                {"name": "ais", "mandatory": false},
+                {"name": "hktm_tf", "mandatory": false}
+            ],
+            "output_products": [{"name": "S01HKMRAW", "mandatory": false, "regex": "^hktm_tf$"}]
+        },
+        {
+            "name": "SARProcessing",
+            "module": "l0.s1.sar_processing_unit",
+            "processing_unit": "SARProcessingUnit",
+            "resources_min": {
+                "dask": {"worker_cpu": 4, "worker_ram": "58GB", "worker_thread_count": 1, "worker_count": 1},
+                "disk": {"size_per_worker": "50GB"}
+            },
+            "input_products": [{"name": "sar", "mandatory": false}],
+            "input_adfs": [
+                {"name": "osf", "mandatory": false},
+                {"name": "fro", "mandatory": false},
+                {"name": "fpo", "mandatory": false},
+                {"name": "calibration", "mandatory": false}
+            ],
+            "output_products": [
+                {"name": "S01SSRAW", "mandatory": false, "regex": "^S01SS[1-6]RAW($|_.*)"},
+                {"name": "S01SSANC", "mandatory": false, "regex": "^S01SS[1-6]ANC($|_.*)"},
+                {"name": "S01SIWRAW", "mandatory": false, "regex": "^S01SIWRAW($|_.*)"},
+                {"name": "S01SIWANC", "mandatory": false, "regex": "^S01SIWANC($|_.*)"},
+                {"name": "S01SEWRAW", "mandatory": false, "regex": "^S01SEWRAW($|_.*)"},
+                {"name": "S01SEWANC", "mandatory": false, "regex": "^S01SEWANC($|_.*)"},
+                {"name": "S01SWVRAW", "mandatory": false, "regex": "^S01SWVRAW($|_.*)"},
+                {"name": "S01SWVANC", "mandatory": false, "regex": "^S01SWVANC($|_.*)"},
+                {"name": "S01SRFRAW", "mandatory": false, "regex": "^S01SRFRAW($|_.*)"},
+                {"name": "S01SRFANC", "mandatory": false, "regex": "^S01SRFANC($|_.*)"},
+                {"name": "S01SENRAW", "mandatory": false, "regex": "^S01SENRAW($|_.*)"},
+                {"name": "S01SENANC", "mandatory": false, "regex": "^S01SENANC($|_.*)"},
+                {"name": "S01SNRAW", "mandatory": false, "regex": "^S01SN[1-6]RAW($|_.*)"},
+                {"name": "S01SNANC", "mandatory": false, "regex": "^S01SN[1-6]ANC($|_.*)"}
+            ]
+        },
+        {
+            "name": "GPSFormatting",
+            "module": "l0.s1.gps_product_formatting_unit",
+            "processing_unit": "GPSProductFormattingProcessingUnit",
+            "resources_min": {
+                "dask": {"worker_cpu": 4, "worker_ram": "58GB", "worker_thread_count": 1, "worker_count": 1},
+                "disk": {"size_per_worker": "50GB"}
+            },
+            "input_products": [{"name": "gps", "mandatory": false}],
+            "input_adfs": [
+                {"name": "osf", "mandatory": false},
+                {"name": "fro", "mandatory": false},
+                {"name": "fpo", "mandatory": false}
+            ],
+            "output_products": [{"name": "S01GPSRAW", "mandatory": false, "regex": "^S01GPSRAW$"}]
+        },
+        {
+            "name": "AISFormatting",
+            "module": "l0.s1.ais_product_formatting_unit",
+            "processing_unit": "AISProductFormattingProcessingUnit",
+            "resources_min": {
+                "dask": {"worker_cpu": 4, "worker_ram": "58GB", "worker_thread_count": 1, "worker_count": 1},
+                "disk": {"size_per_worker": "50GB"}
+            },
+            "input_products": [{"name": "ais", "mandatory": false}],
+            "input_adfs": [
+                {"name": "osf", "mandatory": false},
+                {"name": "fro", "mandatory": false},
+                {"name": "fpo", "mandatory": false}
+            ],
+            "output_products": [{"name": "S01AISRAW", "mandatory": false, "regex": "^S01AISRAW($|_.*)"}]
         }
     ],
     "io": {
@@ -273,6 +368,9 @@
             }
         ],
         "output": [
+            {"name": "S01HKMRAW", "type": "folder", "engine": "cpm_zarr", "writer_params": {"mode": "w", "use_obstore": true}},
+            {"name": "S01GPSRAW", "type": "folder", "engine": "cpm_zarr", "writer_params": {"mode": "w", "use_obstore": true}},
+            {"name": "S01AISRAW", "type": "folder", "engine": "cpm_zarr", "writer_params": {"mode": "w", "use_obstore": true}},
             {
                 "name": "S01SARISP",
                 "type": "folder",
@@ -632,6 +730,79 @@
                             "hktm_tf": 30000
                         }
                     }
+                }
+            ]
+        },
+        {
+            "name": "s1_l0_multi_step",
+            "description": "Run separate CADU, APID, SAR, GPS and AIS processing units. SAR handles datatakes internally; HKTM passes through APID filtering.",
+            "parameters": {
+                "cadu_chunk_size": {
+                    "sar": 10000, "hktm": 10000, "ais": 10000, "gps": 10000, "hktm_tf": 10000
+                },
+                "isp_chunk_size": {
+                    "sar": 30000, "iw": 30000, "ew": 30000, "sm": 30000, "rf": 30000, "wv": 30000,
+                    "s1": 30000, "s2": 30000, "s3": 30000, "s4": 30000, "s5": 30000, "s6": 30000,
+                    "n1": 30000, "n2": 30000, "n3": 30000, "n4": 30000, "n5": 30000, "n6": 30000,
+                    "ais": 30000, "gps": 30000, "hktm_tf": 30000
+                }
+            },
+            "steps": [
+                {
+                    "unit_name": "CADUProcessing",
+                    "step_id": 1,
+                    "input_products": {"S1CADUS": "pipeline_input"},
+                    "output_products": {},
+                    "parameters": {
+                        "mission": "S1",
+                        "apply_mask": false,
+                        "acquisition_report_output_path": "./acquisition_report_output_path"
+                    }
+                },
+                {
+                    "unit_name": "APIDFiltering",
+                    "step_id": 2,
+                    "input_products": {
+                        "sar": "CADUProcessing.1.sar",
+                        "gps": "CADUProcessing.1.gps",
+                        "ais": "CADUProcessing.1.ais",
+                        "hktm_tf": "CADUProcessing.1.hktm_tf"
+                    },
+                    "output_products": {"S01HKMRAW": "pipeline_output"},
+                    "parameters": {"apply_mask": false}
+                },
+                {
+                    "unit_name": "SARProcessing",
+                    "step_id": 3,
+                    "input_products": {"sar": "APIDFiltering.2.sar"},
+                    "output_products": {
+                        "S01SSRAW": "pipeline_output",
+                        "S01SSANC": "pipeline_output",
+                        "S01SIWRAW": "pipeline_output",
+                        "S01SIWANC": "pipeline_output",
+                        "S01SEWRAW": "pipeline_output",
+                        "S01SEWANC": "pipeline_output",
+                        "S01SWVRAW": "pipeline_output",
+                        "S01SWVANC": "pipeline_output",
+                        "S01SRFRAW": "pipeline_output",
+                        "S01SRFANC": "pipeline_output",
+                        "S01SENRAW": "pipeline_output",
+                        "S01SENANC": "pipeline_output",
+                        "S01SNRAW": "pipeline_output",
+                        "S01SNANC": "pipeline_output"
+                    }
+                },
+                {
+                    "unit_name": "GPSFormatting",
+                    "step_id": 4,
+                    "input_products": {"gps": "APIDFiltering.2.gps"},
+                    "output_products": {"S01GPSRAW": "pipeline_output"}
+                },
+                {
+                    "unit_name": "AISFormatting",
+                    "step_id": 5,
+                    "input_products": {"ais": "APIDFiltering.2.ais"},
+                    "output_products": {"S01AISRAW": "pipeline_output"}
                 }
             ]
         }

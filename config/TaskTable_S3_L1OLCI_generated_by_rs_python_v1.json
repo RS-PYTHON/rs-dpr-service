@@ -89,6 +89,16 @@
                     "name": "WATER",
                     "mode": "always",
                     "mandatory": true
+                },
+                {
+                    "name": "DEM",
+                    "mode": "always",
+                    "mandatory": false
+                },
+                {
+                    "name": "ECMWF",
+                    "mode": "always",
+                    "mandatory": false
                 }
             ],
             "output_products": [
@@ -348,6 +358,48 @@
                         }
                     }
                 ]
+            },
+            {
+                "name": "ECMWF",
+                "type": "file",
+                "engine": "cpm_zarr",
+                "alternatives": [
+                    {
+                        "order": 1,
+                        "timeout_seconds": 180,
+                        "query": {
+                            "name": "LatestValIntersectWithoutSatellite",
+                            "parameters": {
+                                "product_type": "ADF_ECMWF",
+                                "start_datetime": "{external_variable.start_datetime}",
+                                "end_datetime": "{external_variable.end_datetime}",
+                                "dTa": 0,
+                                "dTb": 10800
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "name": "DEM",
+                "type": "file",
+                "engine": "cpm_zarr",
+                "alternatives": [
+                    {
+                        "order": 1,
+                        "timeout_seconds": 180,
+                        "query": {
+                            "name": "LatestValCoverWithoutSatellite",
+                            "parameters": {
+                                "product_type": "ADF_GETAS",
+                                "start_datetime": "{external_variable.start_datetime}",
+                                "end_datetime": "{external_variable.end_datetime}",
+                                "dTa": 0,
+                                "dTb": 0
+                            }
+                        }
+                    }
+                ]
             }
         ],
         "output": [
@@ -356,6 +408,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
+                    "mode": "w",
+                    "compute": true,
                     "use_obstore": true
                 }
             },
@@ -364,12 +418,80 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
+                    "mode": "w",
+                    "compute": true,
                     "use_obstore": true
                 }
             }
         ]
     },
     "queries": [
+        {
+            "name": "LatestValCoverWithoutSatellite",
+            "parameters": [
+                "product_type",
+                "start_datetime",
+                "end_datetime",
+                "dTa",
+                "dTb"
+            ],
+            "stac": {
+                "filter": {
+                    "op": "and",
+                    "args": [
+                        {
+                            "op": "=",
+                            "args": [
+                                {
+                                    "property": "product:type"
+                                },
+                                "{product_type}"
+                            ]
+                        },
+                        {
+                            "op": "t_contains",
+                            "args": [
+                                {
+                                    "interval": [
+                                        {
+                                            "property": "start_datetime"
+                                        },
+                                        {
+                                            "property": "end_datetime"
+                                        }
+                                    ]
+                                },
+                                {
+                                    "interval": [
+                                        {
+                                            "op": "-",
+                                            "args": [
+                                                "{start_datetime}",
+                                                "{dTa}"
+                                            ]
+                                        },
+                                        {
+                                            "op": "+",
+                                            "args": [
+                                                "{end_datetime}",
+                                                "{dTb}"
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                "sortby": [
+                    {
+                        "field": "created",
+                        "direction": "desc"
+                    }
+                ],
+                "limit": 1
+            }
+        },
         {
             "name": "LatestValCover",
             "parameters": [

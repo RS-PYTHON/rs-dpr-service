@@ -34,12 +34,16 @@ the [rs-client-libraries](https://github.com/RS-PYTHON/rs-client-libraries).
     uv run pytest -m unit
     ```
 
+    [BlockBuster](https://github.com/cbornet/blockbuster) is enabled automatically during each test to detect
+    blocking calls on asyncio event loops, see
+    [Detect blocking calls with BlockBuster](docs/doc/index.md#detect-blocking-calls-with-blockbuster).
+
     The service must use the same Python and Dask versions as the Dask clusters of the processors, see
     [Dask images](https://github.com/RS-PYTHON/rs-workflow-env/blob/develop/docs/dask_images.md).
 
 ## Documentation
 
-- [DPR processors](docs/doc/index.md): role, architecture, deployment
+- [DPR processors](docs/doc/index.md): role, architecture, deployment, detection of blocking calls with BlockBuster
 - [Cancel a DPR run](docs/doc/cancel-dpr-run.md)
 - [DPR processor integration](docs/doc/processor-integration.md)
 - Online documentation of the whole project: <https://home.rs-python.eu/rs-documentation/>

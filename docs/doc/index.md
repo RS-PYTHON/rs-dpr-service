@@ -197,6 +197,12 @@ EOPF CPM v3 format: their `io` section is split into `input`, `adfs` and `output
 against the JSON schema [schemas/TaskTable.schema.json](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/schemas/TaskTable.schema.json),
 referenced by their `$schema` property.
 
+For `s1_l0`, set `pipeline: s1_l0_multi_step` to run CADU processing, APID filtering, and SAR, GPS and AIS
+processing as separate CPM units. The units pass intermediate products in memory; the SAR unit still handles
+all datatakes internally, without a list of datatake IDs in the task table. HKTM is passed through by the APID
+unit. Use the `S01GPSRAW`, `S01AISRAW` and `S01HKMRAW` output IDs in collection mappings for this pipeline.
+The existing `s1_l0_full` pipeline remains available.
+
 ## Deployment
 
 A Dask client must use the same Python and Dask versions as the Dask cluster it connects to. As the processors don't
@@ -220,6 +226,90 @@ For tests and debugging, the request body can contain an `experimental_config` s
   enabled for all the jobs with the `DPR_LOCAL_CLUSTER=true` environment variable of rs-dpr-service,
 - `local_files`: with a `LocalCluster`, download the inputs from the object storage to a local folder, run the
   processor on the local files, then upload the outputs.
+
+## Detect blocking calls with BlockBuster
+
+rs-dpr-service is an asynchronous service (FastAPI, one event loop per process). A blocking call made from the event
+loop (file or network I/O, `time.sleep`, a synchronous database or HTTP client, waiting for a thread lock...) freezes
+**all** the requests of the service until it returns, including the health probes.
+[BlockBuster](https://github.com/cbornet/blockbuster) detects these calls: it patches the blocking functions of the
+Python standard library (`time.sleep`, `os.*`, `open` and `io` reads and writes, `socket`, `ssl`, `sqlite3`,
+`threading.Lock.acquire`...) and raises a `BlockingError` when one of them is called from a thread that runs an event
+loop. The same calls are allowed from the other threads: in a function run with `asyncio.to_thread`, in a synchronous
+(`def`) endpoint, in a thread pool...
+
+### Where it is enabled
+
+| Where | How | Code |
+|---|---|---|
+| Unit tests | Always: the autouse `blockbuster` fixture (`blockbuster_ctx`) of [tests/conftest.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/tests/conftest.py) activates it during each test. | `tests/conftest.py` |
+| Local mode ([rs-demo](https://github.com/RS-PYTHON/rs-demo)) and debug Docker images | `init_blockbuster()` is called from the lifespan of the application. It activates BlockBuster only if **`RSPY_LOCAL_MODE` and `INSTALLED_BLOCKBUSTER` are both true**. | [`runtime_blockbuster.py`](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/runtime_blockbuster.py) |
+| Demo tests of the CI | `test-rs-demo.sh` of rs-demo greps the logs of every service and fails if it finds a `BlockingError: Blocking call to ...`, even if all the notebooks succeeded. | [test-rs-demo.sh](https://github.com/RS-PYTHON/rs-demo/blob/develop/test-rs-demo.sh) |
+
+**It is disabled in production.** BlockBuster is a `debug` dependency group of `pyproject.toml` (also part of `dev`),
+not a dependency of the service:
+
+- The [Dockerfile](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/.github/Dockerfile) installs it (and its
+  dependency `forbiddenfruit`) only in the `debug-true` stage, built when `DEBUG_MODE=true`, from the
+  `requirements-debug.txt` file that the CI exports from `uv.lock` (`uv export --only-group debug`, pinned versions and
+  hashes, wheels only). This stage also sets `INSTALLED_BLOCKBUSTER=true`.
+- The CI builds debug images for the branches, but not for the git tags: the release images that are deployed on the
+  clusters don't contain BlockBuster.
+- Even in a debug image, `init_blockbuster()` does nothing if `RSPY_LOCAL_MODE` is false (which is the case on the
+  clusters), and BlockBuster is only imported when it is activated: there is no overhead and no behaviour change.
+
+### The errors
+
+| Error | Meaning | What to do |
+|---|---|---|
+| `blockbuster.BlockingError: Blocking call to <function>`, e.g. `io.TextIOWrapper.read`, `os.stat`, `socket.socket.connect`, `time.sleep`, `threading.Lock.acquire` | The most common error. The traceback shows which of our functions called the blocking function from the event loop. | Fix the code (see below). |
+| `--- Logging error ---` followed by a `BlockingError` traceback and a `Call stack:` section, in the service logs | A `BlockingError` raised inside a logging handler: Python `logging` doesn't raise exceptions from the handlers, it prints them. The service keeps running, but it is still a blocking call. The `Call stack:` shows where the log was emitted. | Fix the log handler or the code that blocks (see the traceback). Flushing stdout and stderr is already allowed. |
+| An unexpected `500` response, a failed job or a failed assertion, without any `BlockingError` in the test output | The `BlockingError` was raised, then caught by an `except Exception` (or by the framework), and replaced by another error. | Look for `BlockingError` in the captured logs and in the `__context__` / `__cause__` of the exception, or temporarily narrow the `except`. |
+| `BlockingError` raised from a background thread that runs its own event loop (Dask `LocalCluster`, `dask-gateway`, `distributed.Client`...) | The blocking call is in a dependency, in an event loop that is not the one of the service. | Run the call in a thread if it is ours, otherwise allow it (see below) or call `blockbuster.deactivate()` in the test. |
+| `KeyError: 'xxx'` from `checker.functions["xxx"]` | The name of the function given to BlockBuster doesn't exist. See the `checker.functions` keys. | Use the exact name, e.g. `io.TextIOWrapper.read`. |
+
+### How to fix a blocking call
+
+The usual fix is to run the blocking function in a thread, to keep the event loop free. For example, the task tables
+are read from files:
+
+```python
+import asyncio
+import json
+
+def _read_tasktable(filename: str) -> dict:
+    with open(CONFIG_DIR / filename, encoding="utf-8") as f:
+        return json.load(f)
+
+class S1L0Processor(GenericProcessor):
+    async def get_tasktable(self):
+        # Before: BlockingError: Blocking call to io.TextIOWrapper.read
+        # return _read_tasktable("TaskTable_S1_L0_generated_by_rs_python_v1.json")
+
+        # After
+        return await asyncio.to_thread(_read_tasktable, "TaskTable_S1_L0_generated_by_rs_python_v1.json")
+```
+
+The other solutions are:
+
+- use an asynchronous library (`httpx.AsyncClient`, `aiofiles`...) instead of a synchronous one,
+- declare the endpoint with `def` instead of `async def` if it doesn't need `await`: FastAPI runs it in a thread pool.
+
+If the call cannot be fixed and is harmless (called once per process, in a dependency...), allow it explicitly for the
+function that does it, in
+[`runtime_blockbuster.py`](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/runtime_blockbuster.py),
+with a comment that explains why:
+
+```python
+# The distributed Client checks the versions in its own event loop thread. Python gets the processor name
+# (platform.uname().processor) once per process with a subprocess: 'uname -p'.
+for function in checker.functions.values():
+    function.can_block_in("platform.py", "from_subprocess")
+```
+
+To find which blocking calls a change introduces, run the unit tests (`uv run pytest -m unit`), then the demo tests in
+[local mode](https://github.com/RS-PYTHON/rs-demo/blob/develop/docs/local-mode.md) and search the logs of the services
+for `BlockingError`.
 
 ## Integrate a new processor
 
