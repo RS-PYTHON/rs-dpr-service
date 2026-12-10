@@ -15,6 +15,7 @@
 """Tests for rs_dpr_service.processing_job."""
 
 import json
+import logging
 from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace as NS
@@ -33,6 +34,7 @@ from rs_dpr_service.processing_job import (
     load_job_config,
 )
 from rs_dpr_service.processors.generic_processor import GenericProcessor
+from rs_dpr_service.utils.logging import JobLogHandler
 
 from .conftest import get_cluster_info
 
@@ -255,6 +257,152 @@ def test_wait_returns_when_the_job_succeeds_and_relays_the_logs(launcher):
     assert launcher.wait(JOB_NAME, JOB_ID) == "{}"
 
     launcher._relay_logs.assert_called_once_with("pod-1", JOB_ID)  # pylint: disable=protected-access
+
+
+def test_job_lifecycle_logs_reach_the_job_stream_once(launcher, mocker):
+    """Expose creation and observed pod phases, without claiming readiness early."""
+    job_logger = logging.getLogger("rs_dpr_service.processing_job")
+    handler = JobLogHandler()
+    job_logger.addHandler(handler)
+    try:
+        launcher.batch.create_namespaced_job.return_value = NS(metadata=NS(uid="uid"))
+        launcher.submit(JOB_ID, "mockup", "image:tag", {}, {})
+        launcher.batch.read_namespaced_job_status.side_effect = [
+            make_job(),
+            make_job(),
+            make_job(),
+            make_job(),
+            make_job(succeeded=1),
+        ]
+        launcher.core.list_namespaced_pod.side_effect = [
+            NS(items=[]),
+            NS(items=[make_pod("Pending")]),
+            NS(items=[make_pod("Pending")]),
+            NS(items=[make_pod("Running")]),
+            NS(items=[make_pod("Running")]),
+        ]
+        mocker.patch("rs_dpr_service.processing_job.time.sleep")
+        launcher.wait(JOB_NAME, JOB_ID)
+    finally:
+        job_logger.removeHandler(handler)
+
+    messages = [message for _, message in handler.get_logs(JOB_ID)]
+    assert len(messages) == 4
+    assert "Creating Kubernetes Job" in messages[0] and "processing" in messages[0]
+    assert "Kubernetes Job" in messages[1] and "created" in messages[1]
+    assert "pod-1" in messages[2] and "Pending" in messages[2]
+    assert "pod-1" in messages[3] and "is Running" in messages[3]
+
+
+def test_wait_reports_a_pod_already_completed_without_claiming_running(launcher):
+    """A fast pod can finish before the first poll."""
+    job_logger = logging.getLogger("rs_dpr_service.processing_job")
+    handler = JobLogHandler()
+    job_logger.addHandler(handler)
+    try:
+        launcher.batch.read_namespaced_job_status.return_value = make_job(succeeded=1)
+        launcher.core.list_namespaced_pod.return_value = NS(items=[make_pod("Succeeded")])
+        launcher.wait(JOB_NAME, JOB_ID)
+    finally:
+        job_logger.removeHandler(handler)
+    messages = [message for _, message in handler.get_logs(JOB_ID)]
+    assert len(messages) == 1
+    assert "phase Succeeded" in messages[0]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_relay_groups_package_list_and_keeps_other_logs_live(mocker, interrupted):
+    """Reconstruct the runner package record without buffering normal output."""
+    settings = ProcessingJobSettings("processing", DEFAULT_CONFIG_PATH, "s3-test")
+    launcher = ProcessingJobLauncher(settings, batch_api=mocker.Mock(), core_api=mocker.Mock())
+    job_logger = logging.getLogger("rs_dpr_service.processing_job")
+    handler = JobLogHandler()
+    job_logger.addHandler(handler)
+    header = f"2026-12-10 10:00:00,000 - __main__ - DEBUG - [JOB:{JOB_ID}] Python package versions:"
+
+    def lines():
+        """Check logs are delivered before requesting the next line."""
+        yield f"[JOB:{JOB_ID}] ordinary first"
+        assert "ordinary first" in handler.get_logs(JOB_ID)[0][1]
+        yield header
+        yield "["
+        yield '  "a==1",'
+        if interrupted:
+            raise RuntimeError("stream interrupted")
+        yield '  "b==2"'
+        yield "]"
+        yield f"[JOB:{JOB_ID}] ordinary last"
+
+    mocker.patch("rs_dpr_service.processing_job.watch.Watch").return_value.stream.return_value = lines()
+    try:
+        launcher._relay_logs("pod-1", JOB_ID)  # pylint: disable=protected-access
+    finally:
+        job_logger.removeHandler(handler)
+
+    messages = [message for _, message in handler.get_logs(JOB_ID)]
+    package_message = next(message for message in messages if "Python package versions:" in message)
+    assert 'Python package versions:\n[\n  "a==1",' in package_message
+    if interrupted:
+        assert "stream interrupted" in messages[1] or "Failed to read the logs" in messages[1]
+        assert "b==2" not in package_message
+    else:
+        assert len(messages) == 3
+        assert '"b==2"\n]' in package_message
+        assert "ordinary last" in messages[-1]
+
+
+def test_relay_flushes_unexpected_package_output_and_keeps_following_lines(mocker):
+    """Malformed or interleaved output must not swallow a later log."""
+    settings = ProcessingJobSettings("processing", DEFAULT_CONFIG_PATH, "s3-test")
+    launcher = ProcessingJobLauncher(settings, batch_api=mocker.Mock(), core_api=mocker.Mock())
+    handler = JobLogHandler()
+    job_logger = logging.getLogger("rs_dpr_service.processing_job")
+    job_logger.addHandler(handler)
+    mocker.patch("rs_dpr_service.processing_job.watch.Watch").return_value.stream.return_value = iter(
+        [
+            f"[JOB:{JOB_ID}] Python package versions:",
+            "[",
+            '  "a==1",',
+            f"[JOB:{JOB_ID}] next log",
+            "remaining output",
+        ],
+    )
+    try:
+        launcher._relay_logs("pod-1", JOB_ID)  # pylint: disable=protected-access
+    finally:
+        job_logger.removeHandler(handler)
+    messages = [message for _, message in handler.get_logs(JOB_ID)]
+    assert len(messages) == 3
+    assert 'Python package versions:\n[\n  "a==1",' in messages[0]
+    assert "next log" in messages[1]
+    assert "remaining output" in messages[2]
+
+
+def test_relay_limits_package_buffer(mocker, monkeypatch):
+    """Oversized lists are forwarded rather than accumulating indefinitely."""
+    settings = ProcessingJobSettings("processing", DEFAULT_CONFIG_PATH, "s3-test")
+    launcher = ProcessingJobLauncher(settings, batch_api=mocker.Mock(), core_api=mocker.Mock())
+    handler = JobLogHandler()
+    job_logger = logging.getLogger("rs_dpr_service.processing_job")
+    job_logger.addHandler(handler)
+    monkeypatch.setattr("rs_dpr_service.processing_job.MAX_PACKAGE_LOG_BYTES", 100)
+    mocker.patch("rs_dpr_service.processing_job.watch.Watch").return_value.stream.return_value = iter(
+        [
+            f"[JOB:{JOB_ID}] Python package versions:",
+            "[",
+            f'  "{"a" * 100}==1"',
+            "]",
+        ],
+    )
+    try:
+        launcher._relay_logs("pod-1", JOB_ID)  # pylint: disable=protected-access
+    finally:
+        job_logger.removeHandler(handler)
+    messages = [message for _, message in handler.get_logs(JOB_ID)]
+    assert len(messages) == 3
+    assert messages[0].endswith("Python package versions:\n[")
+    assert f'{"a" * 100}==1' in messages[1]
+    assert messages[2].endswith("]")
 
 
 @pytest.mark.parametrize(

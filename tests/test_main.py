@@ -484,6 +484,45 @@ async def test_get_job_logs_endpoint_streams_buffered_and_new_logs(mocker):
 
 
 @pytest.mark.asyncio
+async def test_job_lifecycle_and_package_list_are_streamed_as_separate_events(mocker):
+    """Keep Kubernetes lifecycle messages and a multiline package list visible in the SSE stream."""
+    process_manager = mocker.Mock()
+    main_module.app.state.process_manager = process_manager
+    process_manager.get_job.return_value = job_record("job-package")
+    main_module.job_log_handler.clear("job-package")
+    mocker.patch("rs_dpr_service.processing_job.watch.Watch").return_value.stream.return_value = iter(
+        [
+            "2026-12-10 10:00:00,000 - __main__ - DEBUG - [JOB:job-package] Python package versions:",
+            "[",
+            '  "a==1",',
+            '  "b==2"',
+            "]",
+        ],
+    )
+    launcher = main_module.ProcessingJobLauncher(
+        mocker.Mock(namespace="processing"),
+        batch_api=mocker.Mock(),
+        core_api=mocker.Mock(),
+    )
+    logging.getLogger("rs_dpr_service.processing_job").info("[JOB:job-package] Kubernetes pod 'pod-1' is Running")
+    launcher._relay_logs("pod-1", "job-package")  # pylint: disable=protected-access
+
+    response = await main_module.get_job_logs_endpoint(logs_request(mocker, [False, True]), "job-package")
+    body_iterator = response.body_iterator
+    try:
+        await anext(body_iterator)
+        lifecycle = await anext(body_iterator)
+        packages = await anext(body_iterator)
+        assert "Kubernetes pod 'pod-1' is Running" in lifecycle
+        assert 'Python package versions:\ndata: [\ndata:   "a==1",\ndata:   "b==2"\ndata: ]\n\n' in packages
+        with pytest.raises(StopAsyncIteration):
+            await anext(body_iterator)
+    finally:
+        await body_iterator.aclose()
+        main_module.job_log_handler.clear("job-package")
+
+
+@pytest.mark.asyncio
 async def test_get_job_logs_endpoint_resumes_from_last_event_id(mocker):
     """Test that a reconnecting client only receives the logs after its Last-Event-ID."""
     process_manager = mocker.Mock()
