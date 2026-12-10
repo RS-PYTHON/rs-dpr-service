@@ -19,10 +19,6 @@ import copy
 import os
 import traceback
 
-from dask.distributed import (  # LocalCluster,
-    Client,
-)
-from dask_gateway.client import GatewayServerError
 from opentelemetry import trace
 from opentelemetry.propagate import inject
 from opentelemetry.trace.span import Span
@@ -55,9 +51,6 @@ class GenericProcessor(BaseProcessor):
 
     NOTE: a new instance of this class is called for every endpoint call.
     """
-
-    # Extension point for processors overriding manage_dask_tasks instead of using a Job
-    supports_kubernetes_job: bool = True
 
     def __init__(
         self,
@@ -145,13 +138,7 @@ class GenericProcessor(BaseProcessor):
         data: dict,
     ) -> tuple[str, dict]:
         """
-        Method used to trigger dask distributed streaming process.
-        It creates dask client object, gets the external dpr_payload sources access token
-        Prepares the tasks for execution
-        Manage eventual runtime exceptions
-
-        Args:
-            catalog_collection (str): Name of the catalog collection.
+        Submit and monitor the Kubernetes Job without blocking the event loop.
 
         Returns:
             tuple: tuple of MIME type and process response (dictionary containing the job ID and a
@@ -163,70 +150,18 @@ class GenericProcessor(BaseProcessor):
             debug_data["jupyter_token"] = f"{data['jupyter_token'][:2]}***{data['jupyter_token'][-3:]}"
         logger.debug(f"Starting main loop for {debug_data}")
 
+        self.job_logger.log_job_execution(JobStatus.running, 0, "Submitting the processing Kubernetes Job")
         try:
-            # Nominal cluster case: run the EOPF driver in a dedicated Kubernetes Job
-            if self.runs_in_kubernetes_job():
-                self.job_logger.log_job_execution(JobStatus.running, 0, "Submitting the processing Kubernetes Job")
-                try:
-                    await asyncio.to_thread(self.manage_processing_job, data)
-                except Exception:  # pylint: disable=broad-exception-caught
-                    self.job_logger.log_job_execution(
-                        JobStatus.failed,
-                        0,
-                        f"Error from the processing Job monitoring thread: {traceback.format_exc()}",
-                        log_exception=True,
-                    )
-                return self.job_logger.get_execute_result()
-
-            # Connect outside the event loop for processors opting out of Jobs.
-            dask_client = await asyncio.to_thread(
-                self.cluster_handler.setup_dask_connection,
-                self.job_logger.job_id,
-            )
-        except KeyError as ke:
-            return self.job_logger.log_job_execution(
-                JobStatus.failed,
-                0,
-                f"Failed to start the dpr-service process: No env var {ke} found",
-                log_exception=True,
-            )
-        except (RuntimeError, GatewayServerError):
-            return self.job_logger.log_job_execution(
-                JobStatus.failed,
-                0,
-                f"Failed to start the dpr-service process: {traceback.format_exc()}",
-                log_exception=True,
-            )
-
-        self.job_logger.log_job_execution(JobStatus.running, 0, "Sending task to the dask cluster")
-
-        # Manage dask tasks in a separate thread
-        # starting a thread for managing the dask callbacks
-        logger.debug("Starting tasks monitoring thread")
-        try:
-            await asyncio.to_thread(
-                self.manage_dask_tasks,
-                dask_client,
-                data,
-            )
+            await asyncio.to_thread(self.manage_processing_job, data)
         except Exception:  # pylint: disable=broad-exception-caught
             self.job_logger.log_job_execution(
                 JobStatus.failed,
                 0,
-                f"Error from tasks monitoring thread: {traceback.format_exc()}",
+                f"Error from the processing Job monitoring thread: {traceback.format_exc()}",
                 log_exception=True,
             )
 
-        # cleanup by disconnecting the dask client
-        if dask_client:
-            await asyncio.to_thread(dask_client.close)
-
         return self.job_logger.get_execute_result()
-
-    @classmethod
-    def runs_in_kubernetes_job(cls) -> bool:
-        """Use a dedicated Kubernetes Job for processor execution."""
-        return cls.supports_kubernetes_job
 
     def manage_processing_job(self, data: dict):
         """Run the processing in a Kubernetes Job and wait for its end."""
@@ -289,10 +224,6 @@ class GenericProcessor(BaseProcessor):
                 return
 
         self.job_logger.log_job_execution(JobStatus.successful, 100, result)
-
-    def manage_dask_tasks(self, dask_client: Client, data: dict):
-        """Submit non-EOPF tasks in processors overriding this method."""
-        raise RuntimeError("This processor uses the EOPF Kubernetes Job runner")
 
     def _handle_error(self, span: Span, e: Exception, error_msg: str):
         record_error(span, e)

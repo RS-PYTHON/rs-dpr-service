@@ -13,29 +13,17 @@
 # limitations under the License.
 
 """
-This module contains the code that is related to dask and/or sent to the dask workers.
-Avoid import unnecessary dependencies here.
+Tasktable retrieval and installation of its helper modules on Dask workers.
 """
 
 import hashlib
 import importlib
-import json
 import logging
 import os
 import re
-import select
-import shutil
-import signal
-import socket
-import subprocess
 import sys
-import tempfile
-import time
 import uuid
 import zipfile
-from collections import deque
-from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from importlib import reload
 from io import BytesIO
@@ -50,13 +38,8 @@ from rs_dpr_service.utils.init_opentelemetry import (
     init_traces,
     start_span,
 )
-from rs_dpr_service.utils.logging import EOPF_OUTPUT_LOG_ATTR
 from rs_dpr_service.utils.runtime import (
     copy_environment,
-    describe_exit_code,
-    format_bytes,
-    get_memory_limit,
-    ignore_eopf_warnings,
     set_aws_env,
 )
 
@@ -64,136 +47,11 @@ from rs_dpr_service.utils.runtime import (
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
-# Env vars of the S3 bucket credentials, used by the SAFE to Zarr conversion
-S3_ENV_VARS = ("S3_ACCESSKEY", "S3_SECRETKEY", "S3_ENDPOINT", "S3_REGION")
-
-# Number of subprocess output lines merged into a single forwarded log record, and the
-# max time a buffered line waits before being flushed anyway.
-LOG_BATCH_SIZE = 50
-LOG_BATCH_INTERVAL_SECONDS = 1
-
-# Number of last subprocess output lines repeated in the error message when the subprocess fails
-LOG_TAIL_SIZE = 20
-
-# Default number of threads of the dask scheduler used by EOPF in the SAFE to Zarr conversion subprocess
-# (DASK_NUM_WORKERS env var, kept if already set in the dask worker environment). EOPF reads each measurement
-# TIFF of a SAFE product in a single chunk, e.g. ~3.7 GiB in memory for the biggest S1 IW SLC products: with
-# one thread per CPU, several TIFFs are loaded at the same time and can exceed the memory of the worker pod.
-CONVERSION_DASK_NUM_WORKERS = "1"
-
-
-def log_worker_resources(job_id: str, directory: str, role: str = "Dask worker"):
-    """
-    Log the container memory limit and free disk space.
-
-    Args:
-        job_id: job id
-        directory: working directory, on the disk where the processing writes its local files
-        role: process description in the diagnostic
-    """
-    try:
-        memory_limit = get_memory_limit()
-        memory = format_bytes(memory_limit) if memory_limit else "no limit"
-        disk = shutil.disk_usage(directory)
-        logger.info(
-            f"[JOB:{job_id}] {role} {get_ip_address()!r} resources: container memory limit: {memory}, "
-            f"free disk space in {directory!r}: {format_bytes(disk.free)} / {format_bytes(disk.total)}",
-        )
-    except Exception as exception:  # pylint: disable=broad-exception-caught
-        logger.debug(f"[JOB:{job_id}] Cannot read the {role.lower()} resources: {exception}")
-
-
-def _should_flush_log_batch(batch: list[str], last_flush: float) -> bool:
-    """Return True if the buffered batch is full, or non-empty and waiting long enough."""
-    if not batch:
-        return False
-    if len(batch) >= LOG_BATCH_SIZE:
-        return True
-    return (time.monotonic() - last_flush) >= LOG_BATCH_INTERVAL_SECONDS
-
-
-def _flush_log_batch(job_id: str, batch: list[str]) -> None:
-    """Log buffered subprocess output lines as a single record, then clear the buffer."""
-    if batch:
-        joined = "\n".join(batch)
-        # The EOPF lines already have their own "date - logger - LEVEL - " prefix: flag the record
-        # so the rs-dpr-service log stream sends them as they are.
-        logger.info(f"[JOB:{job_id}] {joined}", extra={EOPF_OUTPUT_LOG_ATTR: True})
-        batch.clear()
-
-
-def forward_subprocess_output(
-    proc: subprocess.Popen,
-    job_id: str,
-    on_line: Callable[[str], str] | None = None,
-) -> deque[str]:
-    """
-    Forward the subprocess output (proc.stdout, in text mode) to the job log stream, live.
-
-    The lines are forwarded by batches: one dask log record per line floods the rs-dpr-service caller
-    (Client.forward_logging() re-processes every record live). The lines forwarded before a dask worker
-    death are already on the caller side, so they are not lost.
-
-    Args:
-        proc: running subprocess
-        job_id: job id
-        on_line: called for each raw output line (with its line ending), returns the line to forward
-
-    Returns:
-        The last LOG_TAIL_SIZE non-empty forwarded lines.
-    """
-    tail: deque[str] = deque(maxlen=LOG_TAIL_SIZE)
-
-    # Use select() so we can periodically check whether the buffered batch is due for a time-based flush,
-    # even while no new line has arrived yet (readline() alone would block for as long as the processor
-    # stays quiet, which could delay a partial batch by a very long time).
-    batch: list[str] = []
-    last_flush = time.monotonic()
-    while proc.stdout:
-        ready, _, _ = select.select([proc.stdout], [], [], LOG_BATCH_INTERVAL_SECONDS)
-        if ready:
-            line = proc.stdout.readline()
-            if line == "":
-                break
-            if on_line:
-                line = on_line(line)
-
-            # Buffer non-empty lines
-            line = line.rstrip()
-            if line:
-                batch.append(line)
-                tail.append(line)
-
-        # Flush once the batch is full, or once it's been waiting long enough
-        if _should_flush_log_batch(batch, last_flush):
-            _flush_log_batch(job_id, batch)
-            last_flush = time.monotonic()
-
-    # Flush the remaining buffered lines, if any
-    _flush_log_batch(job_id, batch)
-    return tail
-
-
-def format_output_tail(tail: deque[str] | list[str]) -> str:
-    """Return the last subprocess output lines to append to an error message."""
-    if not tail:
-        return " No output."
-    return f" Last {len(tail)} output lines:\n" + "\n".join(tail)
-
-
-def get_ip_address() -> str:
-    """Return IP address, see: https://stackoverflow.com/a/166520"""
-    return socket.gethostbyname(socket.gethostname())
-
-
 # Files of this project uploaded to the dask workers, and associated name in the zip archive
 _UPLOADED_FILES = (
     "__init__.py",
-    "s1_slc_s1ard_format.py",
-    "safe_to_zarr.py",
     "dask/__init__.py",
     "dask/call_dask.py",
-    "dask/storage_access_check.py",
     "utils/__init__.py",
     "utils/init_opentelemetry.py",
     "utils/logging.py",
@@ -431,95 +289,6 @@ class ClusterInfo:
     cluster_instance: str | None = ""
 
 
-@contextmanager
-def conversion_sigterm(proc: subprocess.Popen):
-    """Forward Kubernetes cancellation to the conversion subprocess."""
-    previous = signal.signal(signal.SIGTERM, lambda _signum, _frame: proc.terminate())
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
-def convert_safe_to_zarr(
-    cfg: dict,
-    s3_env: dict[str, str] | None = None,
-    job_id: str = "",
-    *,
-    handle_sigterm: bool = False,
-):
-    """
-    Convert from legacy product (safe format) into Zarr format using EOPF in a subprocess.
-
-    This runs the rs_dpr_service.safe_to_zarr module as a subprocess, passing config as JSON string.
-    Its output is forwarded live to the job log stream.
-
-    Args:
-        cfg: conversion configuration
-        s3_env: S3 bucket credentials env vars (see S3_ENV_VARS) from the calling service, passed to the
-            subprocess because they are not set in the dask worker environment.
-        job_id: job id, to forward the subprocess output to the job log stream
-        handle_sigterm: forward Job termination to the child process (main thread only)
-    """
-
-    # Serialize the config
-    cfg_str = json.dumps(cfg)
-
-    # Jobs use installed sources; uploaded ZIPs remain supported for existing callers.
-    module_path = Path(__file__).resolve()
-    zip_path = Path(str(module_path).split(".zip", maxsplit=1)[0] + ".zip")
-    if module_path.is_file():
-        python_path = module_path.parents[2]
-    elif zip_path.is_file():
-        python_path = zip_path
-    else:
-        raise RuntimeError(f"Cannot locate rs_dpr_service.zip at {zip_path}")
-
-    # Make the same packaged conversion code importable in the subprocess.
-    env = os.environ.copy()
-    env.update(s3_env or {})
-    env["PYTHONPATH"] = str(python_path) + os.pathsep + env.get("PYTHONPATH", "")
-    ignore_eopf_warnings(env)
-    # Load a single chunk at a time in the subprocess dask threaded scheduler, to bound its memory
-    env.setdefault("DASK_NUM_WORKERS", CONVERSION_DASK_NUM_WORKERS)
-
-    # The SAFE is staged in the temporary directory
-    log_worker_resources(job_id, tempfile.gettempdir(), role="Conversion runner")
-
-    # The subprocess writes its result into this pipe, its output contains the logs.
-    # NOTE: the result is read once the subprocess has finished: it must be smaller than the pipe buffer (64 KiB).
-    result_read, result_write = os.pipe()
-    with os.fdopen(result_read, encoding="utf-8") as result_file:
-        try:
-            # Run the converter as a module
-            cmd = [sys.executable, "-m", "rs_dpr_service.safe_to_zarr", cfg_str, str(result_write)]
-            logger.info(f"[JOB:{job_id}] Start the SAFE to Zarr conversion of {cfg.get('safe_uri')!r}")
-            with subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                env=env,
-                pass_fds=(result_write,),
-            ) as proc:
-                # Close our copy of the write end, so the read returns at the subprocess exit
-                os.close(result_write)
-                result_write = -1
-                with conversion_sigterm(proc) if handle_sigterm else nullcontext():
-                    tail = forward_subprocess_output(proc, job_id)
-                    returncode = proc.wait()
-        finally:
-            if result_write >= 0:
-                os.close(result_write)
-
-        if returncode != 0:
-            raise RuntimeError(f"Conversion failed: {describe_exit_code(returncode)}.{format_output_tail(tail)}")
-        result = result_file.read().strip()
-    if not result:
-        raise RuntimeError(f"Conversion failed: no result written.{format_output_tail(tail)}")
-    return result
-
-
 class TaskTableCaller:
     """Load a processor tasktable on a Dask worker."""
 
@@ -585,20 +354,3 @@ class TaskTableCaller:
             default_mode = class_.get_default_mode()
             tasktable = class_.get_tasktable_description(default_mode)
             return tasktable
-
-    # pylint: disable=import-outside-toplevel
-
-    # Get logging configuration file
-    # log_conf_file = self.payload_contents.get("logging")
-
-    # Patch the log config to set "disable_existing_loggers" to False else the logs are disabled.
-    # This is a workaround for https://gitlab.eopf.copernicus.eu/cpm/eopf-cpm/-/issues/837
-    # if log_conf_file:
-    #     log_conf_file = osp.join(payload_dir, log_conf_file)
-    #     logger.warning("Patching logging configuration to use"
-    # "'disable_existing_loggers=False': {log_conf_file!r}")
-    #     with open(log_conf_file, encoding="utf-8") as opened:
-    #         log_conf_contents = yaml.safe_load(opened)
-    #         log_conf_contents["disable_existing_loggers"] = False
-    #     with open(log_conf_file, "w+", encoding="utf-8") as opened:
-    #         opened.write(yaml.safe_dump(log_conf_contents))

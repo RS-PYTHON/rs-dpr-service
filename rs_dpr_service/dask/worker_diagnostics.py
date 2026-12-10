@@ -29,8 +29,8 @@ from typing import Any
 from distributed import KilledWorker
 from distributed.client import Client as DaskClient
 
-from rs_dpr_service.dask.call_dask import format_bytes
 from rs_dpr_service.utils.logging import Logging
+from rs_dpr_service.utils.runtime import format_bytes
 
 logger = Logging.default(__name__)
 

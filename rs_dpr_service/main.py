@@ -542,11 +542,10 @@ async def delete_job_endpoint(request: Request, job_id=Annotated[str, Path(..., 
     """Deletes a specific job from the database."""
 
     # Delete the processing Job: its pod receives SIGTERM and the runner stops EOPF
-    if GenericProcessor.runs_in_kubernetes_job():
-        try:
-            await asyncio.to_thread(ProcessingJobLauncher().delete, job_id)
-        except Exception:  # pylint: disable=broad-exception-caught
-            logger.exception(f"Failed to delete the processing Kubernetes Job of job {job_id!r}")
+    try:
+        await asyncio.to_thread(ProcessingJobLauncher().delete, job_id)
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception(f"Failed to delete the processing Kubernetes Job of job {job_id!r}")
 
     try:
         job = app.state.process_manager.get_job(job_id)
