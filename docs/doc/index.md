@@ -46,8 +46,9 @@ message contains the error details.
 
 ## How a processor is run
 
-EOPF processors run in a dedicated Kubernetes Job, in both local and cluster modes.
-Only SAFE to Zarr conversion and dynamic tasktable retrieval run as Dask tasks.
+EOPF processors and SAFE to Zarr conversions run in a dedicated Kubernetes Job, in both local and cluster modes.
+Dynamic tasktable retrieval and the runner's storage-access preflight still execute short operations on Dask
+workers; the processor driver itself no longer occupies a worker.
 The former EOPF Dask-task fallback and inline execution in rs-dpr-service have been removed.
 `DPR_PROCESSING_IN_KUBERNETES_JOB` is no longer used.
 
@@ -65,7 +66,8 @@ Two kinds of Docker images are involved:
 
 rs-dpr-service creates one Kubernetes Job per EOPF execution, that runs the
 [standalone driver](#experimental-standalone-driver) and connects to the Dask cluster of the processor as a client.
-The SAFE to Zarr conversion keeps its Dask task path.
+SAFE to Zarr conversions use the same launcher and template, but run locally in a CPM Job, without submitting
+tasks to the Gateway cluster (see [SAFE to Zarr conversion](#safe-to-zarr-conversion)).
 
 ```mermaid
 flowchart LR
@@ -81,7 +83,8 @@ flowchart LR
 ```
 
 1. rs-dpr-service looks up the Dask cluster through Dask Gateway, without connecting to it, and uses its `image`
-   option as the Job image: the driver and the workers always have the same EOPF, processor, Python and Dask versions.
+   option as the Job image: newly started driver Pods and workers use the same configured image. Use immutable image
+   tags or digests to ensure they resolve to the same image version.
 2. It builds the Job from the `template` of `config/processing_job.yaml` (or of the file given by
    `DPR_PROCESSING_JOB_CONFIG`). The request values are set in the parsed manifest, never substituted in the YAML
    text. All processors use the runner container resources from the template: requests of `500m` CPU / `16Gi`
@@ -93,7 +96,11 @@ flowchart LR
    the Job and owned by it, so that Kubernetes deletes it with the Job. The S3 credentials come from the existing
    Secret named by `DPR_PROCESSING_JOB_S3_SECRET`.
 4. rs-dpr-service polls the Job status every `DPR_PROCESSING_JOB_POLL_SECONDS` seconds (default 5) and relays the
-   Pod logs to the job logs. It reports an explicit error for an OOM-killed driver or an image pull error.
+   Pod logs to the job logs. The stream includes Kubernetes Job creation and the first observed Pod phase,
+   followed by `Running` if observed; a short-lived Pod may already have finished at the first poll.
+   `Running` is the Kubernetes Pod phase, not a readiness or processor-start guarantee. The runner's Python package
+   list is grouped into one log entry when complete; other output is forwarded immediately. It reports an explicit
+   error for an OOM-killed driver or an image pull error.
 5. The cancellation (`DELETE /dpr/jobs/{job_id}`) deletes the Job: the runner receives SIGTERM and stops EOPF.
 
 | Environment variable | Default | Description |
@@ -106,6 +113,20 @@ flowchart LR
 The service account of rs-dpr-service needs, in the Job namespace: `create` and `delete` on `jobs`, `get` on
 `jobs/status`, `create`, `patch` and `delete` on `secrets`, `list` on `pods` and `get` on `pods/log`. The
 rs-dpr-service Helm chart always creates these permissions. The former `processingJob.enabled` switch has been removed.
+
+The per-run monitor is an in-process background task; restarting rs-dpr-service does not currently resume monitoring
+an existing Kubernetes Job. The shared template does not set a default start timeout or execution deadline, and
+namespace quotas and node placement are deployment responsibilities. Cancellation uses background Job deletion;
+the endpoint currently logs Kubernetes deletion errors but still deletes the OGC job record, and a cancellation
+before Job creation can race with submission. Pod log streaming does not currently reconnect after an interrupted
+Kubernetes stream. Job submission is not an idempotent retry protocol: on a create or owner-patch error the service
+attempts to delete the Job and Secret, including after an ambiguous API timeout. Plan operations and retries with
+these limitations in mind.
+
+The separate tasktable endpoint still creates a Dask client and uploads worker-side Python code; it therefore still
+requires compatible Python/Dask versions and forwards service environment settings to workers. The driver's
+worker storage checks also submit the payload and storage options as Dask task arguments. Job Secrets avoid
+serializing the JupyterHub token in the processor driver task, but do not remove all Dask-side credential exposure.
 
 #### Manual test on an existing installation
 
@@ -242,9 +263,41 @@ The payload files follow the format of EOPF CPM v3. Before triggering the proces
 ## SAFE to Zarr conversion
 
 The `conv_safe_zarr` process converts a legacy SAFE product to Zarr with the EOPF `convert` function, on the
-`cpm3` Dask cluster (CPM 3.1.0rc4, with the SAFE reader of eopf-safe 1.0.0rc1). The conversion runs in a subprocess of a Dask worker
-([safe_to_zarr.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/safe_to_zarr.py)): the
-SAFE product is downloaded to the worker, converted locally, then the Zarr product is uploaded to the bucket.
+image selected by the `cpm3` Gateway cluster (CPM 3.1.0rc4, with the SAFE reader of eopf-safe 1.0.0rc1).
+The service only queries Gateway for the image; no conversion task occupies or connects to a Gateway worker.
+The existing cluster selection parameters remain unchanged.
+
+The Job runs `python -u -m rs_dpr_service.runner.conversion_runner`, which launches
+[safe_to_zarr.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/safe_to_zarr.py)
+in a subprocess. The SAFE product and target Zarr are staged locally, then the Zarr product is uploaded to S3.
+EOPF uses its local threaded Dask scheduler, with `DASK_NUM_WORKERS=1` by default to avoid loading several large
+measurement TIFFs simultaneously. A value set in the Job template is preserved.
+
+The service sets `JOB_ID`, `INPUT_SAFE_PATH`, `OUTPUT_ZARR_DIR_PATH` and `ZARR_FORMAT` (default `2`)
+in the runner environment; the API still accepts `input_safe_path`, `output_zarr_dir_path` and
+`zarr_format`. The existing S3 environment variables are supplied by the Job configuration and Secret.
+The output name remains `<SAFE basename before its first dot>.zarr` under the requested target directory.
+
+- **Resources and disk:** conversions use the shared Job template, including its default `16Gi` memory limit,
+  CPU settings, volumes, scheduling and deadlines. These resources now cover the whole conversion, not just
+  orchestration. Provision enough temporary disk for the SAFE and Zarr together; an in-memory `emptyDir` also
+  counts toward the pod memory limit. To move staging, mount a disk-backed volume and set `TMPDIR` in the
+  `eopf-runner` container of the template. Measure a representative full product before increasing concurrency.
+- **Credentials:** the Job uses `DPR_PROCESSING_JOB_S3_SECRET`, not credentials serialized in a Dask task.
+  No JupyterHub token or local Gateway credentials are passed to conversion Jobs.
+- **Status, logs and cancellation:** the usual Job monitoring and pod logs are used. Deleting the OGC job deletes
+  the Kubernetes Job; SIGTERM is forwarded to the conversion subprocess. Container OOM failures are diagnosed
+  by the same launcher as processor failures. Blocking S3 preflight checks run outside the API event loop.
+- **Result:** the existing JSON result (`message`, `eopf_version`, `safe_uri`, `zarr_uri`, plus any
+  `product_format` and `warning`) is written to `/dev/termination-log` before successful exit, then persisted
+  as the OGC job message. It is not parsed from logs. Kubernetes limits this file to **4096 bytes**; the runner
+  explicitly fails for an oversized result, and the service rejects missing, malformed or incomplete results.
+  The produced data may already exist if persisting the result fails; check the target before retrying.
+
+**Upgrade order:** rebuild the Dask base images with the matching rs-dpr-service runner sources, rebuild both
+`cpm3/k8s` and `cpm3/local`, then recreate/select the CPM Gateway cluster using the new image before deploying
+the updated service. Existing CPM images do not contain the conversion entrypoint. No new Helm value or RBAC
+permission is required beyond those already used for processor Jobs.
 
 ### Sentinel-1 SLC products: S1 ARD format
 
