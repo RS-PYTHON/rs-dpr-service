@@ -274,7 +274,11 @@ class GenericProcessor(BaseProcessor):
                     env,
                     credentials,
                 )
-                self.job_logger.log_job_execution(JobStatus.running, 50, f"Kubernetes Job {name!r} running")
+                self.job_logger.log_job_execution(
+                    JobStatus.running,
+                    50,
+                    f"Kubernetes Job {name!r} created; waiting for pod",
+                )
                 result = launcher.wait(name, job_id, conversion=processor_name == "conversion")
 
             except ProcessingJobError as e:

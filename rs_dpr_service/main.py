@@ -49,7 +49,7 @@ from rs_dpr_service.openapi_validation import (
     validate_request,
     validate_response,
 )
-from rs_dpr_service.processing_job import POD_LOGS_LOGGER, ProcessingJobLauncher
+from rs_dpr_service.processing_job import ProcessingJobLauncher
 from rs_dpr_service.processors.conversion_processor import ConversionProcessor
 from rs_dpr_service.processors.eopf_processors import (
     CRIL0Processor,
@@ -109,8 +109,8 @@ job_log_handler = JobLogHandler()
 job_log_handler.setLevel(logging.DEBUG)
 # Attach to the logger where dask_client.forward_logging sends worker logs
 logging.getLogger("rs_dpr_service.dask.call_dask").addHandler(job_log_handler)
-# Attach to the logger where the processing Job pod logs are relayed
-logging.getLogger(POD_LOGS_LOGGER).addHandler(job_log_handler)
+# Attach to both Job lifecycle logs and the child logger relaying its pod logs.
+logging.getLogger("rs_dpr_service.processing_job").addHandler(job_log_handler)
 
 
 class DatabaseJobFormatError(Exception):

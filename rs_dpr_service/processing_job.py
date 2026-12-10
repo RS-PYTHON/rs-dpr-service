@@ -52,6 +52,9 @@ RUNNER_COMMAND = ["python", "-u", "-m", "rs_dpr_service.runner.eopf_runner"]
 CONVERSION_COMMAND = ["python", "-u", "-m", "rs_dpr_service.runner.conversion_runner"]
 CONVERSION_RESULT_PATH = "/dev/termination-log"
 
+# Bound buffering of the runner's multiline package list.
+MAX_PACKAGE_LOG_BYTES = 1024 * 1024
+
 
 # Container waiting reasons that Kubernetes retries forever: fail the processing instead of waiting.
 FATAL_WAITING_REASONS = ["ImagePullBackOff", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError"]
@@ -285,6 +288,7 @@ class ProcessingJobLauncher:
             "metadata": {"name": name, "namespace": namespace, "labels": manifest["metadata"]["labels"]},
             "stringData": credentials,
         }
+        logger.info(f"[JOB:{job_id}] Creating Kubernetes Job {name!r} in namespace {namespace!r}")
         # Create the secret first, else the pod could start without it
         self.core.create_namespaced_secret(namespace, secret)
         try:
@@ -305,10 +309,19 @@ class ProcessingJobLauncher:
             ProcessingJobError: the Job failed, was deleted, or its pod cannot start.
         """
         log_thread: threading.Thread | None = None
+        observed_pod = None
+        running_pod = None
         try:
             while True:
                 job = self._read_job_status(name)
                 pod = self._get_pod(name)
+
+                if pod and pod.metadata.name != observed_pod:
+                    observed_pod = pod.metadata.name
+                    logger.info(f"[JOB:{job_id}] Kubernetes pod {observed_pod!r} observed: phase {pod.status.phase}")
+                if pod and pod.status.phase == "Running" and pod.metadata.name != running_pod:
+                    running_pod = pod.metadata.name
+                    logger.info(f"[JOB:{job_id}] Kubernetes pod {running_pod!r} is Running")
 
                 if log_thread is None:
                     log_thread = self._start_log_thread(pod, job_id)
@@ -406,6 +419,14 @@ class ProcessingJobLauncher:
     def _relay_logs(self, pod_name: str, job_id: str):
         """Send the runner log lines to the job log stream."""
         job_tag = f"[JOB:{job_id}]"
+        package_lines: list[str] = []
+        package_bytes = 0
+
+        def emit(lines: list[str]):
+            """Keep the original job tag for the SSE log handler."""
+            message = "\n".join(lines)
+            pod_logger.info(message if job_tag in message else f"{job_tag} {message}")
+
         try:
             for line in watch.Watch().stream(
                 self.core.read_namespaced_pod_log,
@@ -414,9 +435,34 @@ class ProcessingJobLauncher:
                 container=CONTAINER_NAME,
                 follow=True,
             ):
-                pod_logger.info(line if job_tag in line else f"{job_tag} {line}")
+                if package_lines:
+                    stripped = line.strip()
+                    valid = stripped == ("[" if len(package_lines) == 1 else "]")
+                    if len(package_lines) > 1 and not valid:
+                        try:
+                            valid = isinstance(json.loads(stripped.removesuffix(",")), str)
+                        except json.JSONDecodeError:
+                            valid = False
+                    size = len(line.encode("utf-8")) + 1
+                    if valid and package_bytes + size <= MAX_PACKAGE_LOG_BYTES:
+                        package_lines.append(line)
+                        package_bytes += size
+                        if stripped == "]":
+                            emit(package_lines)
+                            package_lines.clear()
+                        continue
+                    emit(package_lines)
+                    package_lines.clear()
+                if job_tag in line and line.endswith("Python package versions:"):
+                    package_lines.append(line)
+                    package_bytes = len(line.encode("utf-8"))
+                else:
+                    emit([line])
         except Exception:  # pylint: disable=broad-exception-caught
             logger.exception(f"{job_tag} Failed to read the logs of pod {pod_name!r}")
+        finally:
+            if package_lines:
+                emit(package_lines)
 
 
 def load_kubernetes_config():
