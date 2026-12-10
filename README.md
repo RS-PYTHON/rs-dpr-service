@@ -1,7 +1,7 @@
 # rs-dpr-service
 
 The web service of [RS-Python](https://home.rs-python.eu/), the Copernicus Reference System Python, that runs the
-[EOPF](https://eopf.copernicus.eu/) DPR processors (the re-engineered Sentinel processors) on the RS-Python
+[EOPF](https://eof.esa.int/eopf/) DPR processors (the re-engineered Sentinel processors) on the RS-Python
 [Dask](https://www.dask.org/) clusters, with an [OGC API - Processes](https://ogcapi.ogc.org/processes/) interface.
 
 ## Overview

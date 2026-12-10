@@ -2,7 +2,7 @@
 
 Running the **DPR processors** (Data PRocessors) is the main purpose of RS-Python. The DPR processors are the
 re-engineered Sentinel-1, Sentinel-2 and Sentinel-3 processors, written in Python by the
-[EOPF](https://eopf.copernicus.eu/) (Earth Observation Processing Framework) project of ESA, on top of the
+[EOPF](https://eof.esa.int/eopf/) (Earth Observation Processing Framework) project of ESA, on top of the
 [EOPF Core Python Modules (CPM)](https://cpm.pages.eopf.copernicus.eu/eopf-cpm/main/index.html)
 ([source code](https://gitlab.eopf.copernicus.eu/cpm/eopf-cpm)). They generate products in the
 [Zarr](https://zarr.dev/) format (see the [EOPF sample notebooks](https://github.com/EOPF-Sample-Service/eopf-sample-notebooks)).
