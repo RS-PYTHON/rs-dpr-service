@@ -67,6 +67,25 @@ class ProcessingJobError(RuntimeError):
     """The processing Kubernetes Job failed or could not be run."""
 
 
+def _is_package_log_line(line: str, *, first: bool) -> bool:
+    """Recognize the opening bracket, a package string, or the closing bracket."""
+    stripped = line.strip()
+    if first:
+        return stripped == "["
+    if stripped == "]":
+        return True
+    try:
+        return isinstance(json.loads(stripped.removesuffix(",")), str)
+    except json.JSONDecodeError:
+        return False
+
+
+def _emit_pod_log(lines: list[str], job_tag: str):
+    """Keep the original job tag for the SSE log handler."""
+    message = "\n".join(lines)
+    pod_logger.info(message if job_tag in message else f"{job_tag} {message}")
+
+
 @dataclass
 class ProcessingJobSettings:
     """
@@ -422,11 +441,6 @@ class ProcessingJobLauncher:
         package_lines: list[str] = []
         package_bytes = 0
 
-        def emit(lines: list[str]):
-            """Keep the original job tag for the SSE log handler."""
-            message = "\n".join(lines)
-            pod_logger.info(message if job_tag in message else f"{job_tag} {message}")
-
         try:
             for line in watch.Watch().stream(
                 self.core.read_namespaced_pod_log,
@@ -435,34 +449,30 @@ class ProcessingJobLauncher:
                 container=CONTAINER_NAME,
                 follow=True,
             ):
+                if (
+                    package_lines
+                    and _is_package_log_line(line, first=len(package_lines) == 1)
+                    and package_bytes + len(line.encode("utf-8")) + 1 <= MAX_PACKAGE_LOG_BYTES
+                ):
+                    package_lines.append(line)
+                    package_bytes += len(line.encode("utf-8")) + 1
+                    if line.strip() == "]":
+                        _emit_pod_log(package_lines, job_tag)
+                        package_lines.clear()
+                    continue
                 if package_lines:
-                    stripped = line.strip()
-                    valid = stripped == ("[" if len(package_lines) == 1 else "]")
-                    if len(package_lines) > 1 and not valid:
-                        try:
-                            valid = isinstance(json.loads(stripped.removesuffix(",")), str)
-                        except json.JSONDecodeError:
-                            valid = False
-                    size = len(line.encode("utf-8")) + 1
-                    if valid and package_bytes + size <= MAX_PACKAGE_LOG_BYTES:
-                        package_lines.append(line)
-                        package_bytes += size
-                        if stripped == "]":
-                            emit(package_lines)
-                            package_lines.clear()
-                        continue
-                    emit(package_lines)
+                    _emit_pod_log(package_lines, job_tag)
                     package_lines.clear()
                 if job_tag in line and line.endswith("Python package versions:"):
                     package_lines.append(line)
                     package_bytes = len(line.encode("utf-8"))
-                else:
-                    emit([line])
+                    continue
+                _emit_pod_log([line], job_tag)
         except Exception:  # pylint: disable=broad-exception-caught
             logger.exception(f"{job_tag} Failed to read the logs of pod {pod_name!r}")
         finally:
             if package_lines:
-                emit(package_lines)
+                _emit_pod_log(package_lines, job_tag)
 
 
 def load_kubernetes_config():

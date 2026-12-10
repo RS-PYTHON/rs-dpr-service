@@ -423,26 +423,28 @@ class ProcessorCaller:
             if settings.LOCAL_MODE
             else JupyterHubAuth(api_token=self.cluster_info.jupyter_token)
         )
-        with Gateway(address=self.dask_gateway_address, auth=auth) as gateway:
-            with gateway.connect(self.cluster_info.cluster_instance, shutdown_on_close=False) as cluster:
-                with cluster.get_client(set_as_default=False) as dask_client:
-                    dask_client.wait_for_workers(1, timeout=60)
-                    workers = dask_client.scheduler_info()["workers"]
-                    if not workers:
-                        raise RuntimeError("No active Dask workers available for storage checks")
-                    checks = [
-                        dask_client.submit(
-                            check_storage_access,
-                            self.payload_contents,
-                            storage_options,
-                            self.job_id,
-                            workers=[worker],
-                            allow_other_workers=False,
-                            pure=False,
-                        )
-                        for worker in workers
-                    ]
-                    dask_client.gather(checks)
+        with (
+            Gateway(address=self.dask_gateway_address, auth=auth) as gateway,
+            gateway.connect(self.cluster_info.cluster_instance, shutdown_on_close=False) as cluster,
+            cluster.get_client(set_as_default=False) as dask_client,
+        ):
+            dask_client.wait_for_workers(1, timeout=60)
+            workers = dask_client.scheduler_info()["workers"]
+            if not workers:
+                raise RuntimeError("No active Dask workers available for storage checks")
+            checks = [
+                dask_client.submit(
+                    check_storage_access,
+                    self.payload_contents,
+                    storage_options,
+                    self.job_id,
+                    workers=[worker],
+                    allow_other_workers=False,
+                    pure=False,
+                )
+                for worker in workers
+            ]
+            dask_client.gather(checks)
 
     @staticmethod
     def _validate_payload(payload_file: str):

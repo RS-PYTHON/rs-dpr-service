@@ -157,7 +157,7 @@ def test_conversion_manifest_uses_cpm_entrypoint_and_preserves_resources():
         image="cpm3:test",
         env=env,
         namespace="processing",
-        s3_secret_name="s3-test",
+        s3_secret_name="s3-test",  # nosec B106: not an actual secret
     )
     container = runner_container(manifest)
     assert container["command"] == ["python", "-u", "-m", "rs_dpr_service.runner.conversion_runner"]
@@ -279,10 +279,14 @@ def test_job_lifecycle_logs_reach_the_job_stream_once(launcher, mocker):
 
     messages = [message for _, message in handler.get_logs(JOB_ID)]
     assert len(messages) == 4
-    assert "Creating Kubernetes Job" in messages[0] and "processing" in messages[0]
-    assert "Kubernetes Job" in messages[1] and "created" in messages[1]
-    assert "pod-1" in messages[2] and "Pending" in messages[2]
-    assert "pod-1" in messages[3] and "is Running" in messages[3]
+    assert "Creating Kubernetes Job" in messages[0]
+    assert "processing" in messages[0]
+    assert "Kubernetes Job" in messages[1]
+    assert "created" in messages[1]
+    assert "pod-1" in messages[2]
+    assert "Pending" in messages[2]
+    assert "pod-1" in messages[3]
+    assert "is Running" in messages[3]
 
 
 def test_wait_reports_a_pod_already_completed_without_claiming_running(launcher):

@@ -506,10 +506,10 @@ async def test_get_job_logs_endpoint_streams_buffered_and_new_logs(mocker):
 
 
 @pytest.mark.asyncio
-async def test_job_lifecycle_and_package_list_are_streamed_as_separate_events(mocker):
+async def test_job_lifecycle_and_package_list_are_streamed_as_separate_events(mocker, monkeypatch):
     """Keep Kubernetes lifecycle messages and a multiline package list visible in the SSE stream."""
     process_manager = mocker.Mock()
-    main_module.app.state.process_manager = process_manager
+    monkeypatch.setattr(main_module.app.state, "process_manager", process_manager, raising=False)
     process_manager.get_job.return_value = job_record("job-package")
     main_module.job_log_handler.clear("job-package")
     mocker.patch("rs_dpr_service.processing_job.watch.Watch").return_value.stream.return_value = iter(

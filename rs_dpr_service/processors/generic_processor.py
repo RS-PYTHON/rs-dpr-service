@@ -194,10 +194,9 @@ class GenericProcessor(BaseProcessor):
                     trace_carrier=carrier,
                 )
                 launcher = ProcessingJobLauncher()
-                credentials = (
-                    {}
-                    if processor_name == "conversion"
-                    else (
+                credentials = {}
+                if processor_name != "conversion":
+                    credentials = (
                         {
                             "LOCAL_DASK_USERNAME": os.environ["LOCAL_DASK_USERNAME"],
                             "LOCAL_DASK_PASSWORD": os.environ["LOCAL_DASK_PASSWORD"],
@@ -205,7 +204,6 @@ class GenericProcessor(BaseProcessor):
                         if LOCAL_MODE
                         else {"JUPYTERHUB_API_TOKEN": self.cluster_handler.cluster_info.jupyter_token}
                     )
-                )
                 name = launcher.submit(
                     job_id,
                     processor_name,
