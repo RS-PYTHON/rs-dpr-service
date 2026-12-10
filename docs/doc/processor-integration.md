@@ -1,7 +1,7 @@
 # DPR processor integration
 
 This procedure validates a new DPR processor (or a new version of a processor) and integrates it into RS-Python. It
-starts with a delivery of the processor by the [EOPF](https://eopf.copernicus.eu/) project and ends with:
+starts with a delivery of the processor by the [EOPF](https://eof.esa.int/eopf/) project and ends with:
 
 - a Prefect flow able to generate the products of the processor from the Copernicus data sources (CADIP, AUXIP,
   PRIP, CDSE...), that calls the generic processing flow `process-generic`,
