@@ -23,6 +23,7 @@ from types import SimpleNamespace as NS
 import pytest
 from kubernetes.client.exceptions import ApiException
 from pygeoapi.util import JobStatus
+from urllib3.exceptions import ProtocolError
 
 from rs_dpr_service.processing_job import (
     DEFAULT_CONFIG_PATH,
@@ -247,7 +248,9 @@ def test_wait_returns_when_the_job_succeeds_and_relays_the_logs(launcher):
 
     assert launcher.wait(JOB_NAME, JOB_ID) == "{}"
 
-    launcher._relay_logs.assert_called_once_with("pod-1", JOB_ID)  # pylint: disable=protected-access
+    relay_args = launcher._relay_logs.call_args.args  # pylint: disable=protected-access
+    assert relay_args[:2] == ("pod-1", JOB_ID)
+    assert relay_args[2].is_set()  # The relay stops reconnecting once the Job is finished
 
 
 def test_job_lifecycle_logs_reach_the_job_stream_once(launcher, mocker):
@@ -306,7 +309,7 @@ def test_wait_reports_a_pod_already_completed_without_claiming_running(launcher)
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_relay_groups_package_list_and_keeps_other_logs_live(mocker, interrupted):
+def test_relay_groups_package_list_and_keeps_other_logs_live(mocker, monkeypatch, interrupted):
     """Reconstruct the runner package record without buffering normal output."""
     settings = ProcessingJobSettings("processing", DEFAULT_CONFIG_PATH, "s3-test")
     launcher = ProcessingJobLauncher(settings, batch_api=mocker.Mock(), core_api=mocker.Mock())
@@ -329,6 +332,7 @@ def test_relay_groups_package_list_and_keeps_other_logs_live(mocker, interrupted
         yield f"[JOB:{JOB_ID}] ordinary last"
 
     mocker.patch("rs_dpr_service.processing_job.watch.Watch").return_value.stream.return_value = lines()
+    monkeypatch.setattr("rs_dpr_service.processing_job.LOG_RECONNECT_DELAYS", (0,))
     try:
         launcher._relay_logs("pod-1", JOB_ID)  # pylint: disable=protected-access
     finally:
@@ -338,12 +342,57 @@ def test_relay_groups_package_list_and_keeps_other_logs_live(mocker, interrupted
     package_message = next(message for message in messages if "Python package versions:" in message)
     assert 'Python package versions:\n[\n  "a==1",' in package_message
     if interrupted:
-        assert "stream interrupted" in messages[1] or "Failed to read the logs" in messages[1]
+        assert "stream interrupted" in messages[1]
         assert "b==2" not in package_message
     else:
         assert len(messages) == 3
         assert '"b==2"\n]' in package_message
         assert "ordinary last" in messages[-1]
+
+
+def test_relay_reconnects_without_duplicating_logs(mocker, monkeypatch):
+    """A log stream cut by Kubernetes resumes after the last relayed line."""
+    settings = ProcessingJobSettings("processing", DEFAULT_CONFIG_PATH, "s3-test")
+    launcher = ProcessingJobLauncher(settings, batch_api=mocker.Mock(), core_api=mocker.Mock())
+    handler = JobLogHandler()
+    job_logger = logging.getLogger("rs_dpr_service.processing_job")
+    job_logger.addHandler(handler)
+    monkeypatch.setattr("rs_dpr_service.processing_job.LOG_RECONNECT_DELAYS", (0,))
+
+    def cut_stream():
+        """Simulate the stream closed by a proxy after a long silence of the processor."""
+        yield "2026-12-11T09:47:10.5643Z first"
+        raise ProtocolError("Response ended prematurely")
+
+    stream = mocker.patch("rs_dpr_service.processing_job.watch.Watch").return_value.stream
+    stream.side_effect = [
+        cut_stream(),
+        iter(["2026-12-11T09:47:10.5643Z first", "2026-12-11T09:59:28.209530389Z second"]),
+    ]
+    try:
+        launcher._relay_logs("pod-1", JOB_ID)  # pylint: disable=protected-access
+    finally:
+        job_logger.removeHandler(handler)
+
+    messages = [message for _, message in handler.get_logs(JOB_ID)]
+    assert len(messages) == 3
+    assert messages[0].endswith(" first")
+    assert "interrupted" in messages[1]
+    assert messages[2].endswith(" second")
+    assert stream.call_args_list[0].kwargs["since_seconds"] is None
+    assert stream.call_args_list[1].kwargs["since_seconds"] >= 1
+
+
+def test_relay_stops_when_the_pod_is_deleted(mocker):
+    """No reconnection loop once the pod is gone."""
+    settings = ProcessingJobSettings("processing", DEFAULT_CONFIG_PATH, "s3-test")
+    launcher = ProcessingJobLauncher(settings, batch_api=mocker.Mock(), core_api=mocker.Mock())
+    stream = mocker.patch("rs_dpr_service.processing_job.watch.Watch").return_value.stream
+    stream.side_effect = ApiException(status=404)
+
+    launcher._relay_logs("pod-1", JOB_ID)  # pylint: disable=protected-access
+
+    stream.assert_called_once()
 
 
 def test_relay_flushes_unexpected_package_output_and_keeps_following_lines(mocker):

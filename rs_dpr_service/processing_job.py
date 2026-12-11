@@ -27,6 +27,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,13 @@ CONVERSION_RESULT_PATH = "/dev/termination-log"
 
 # Bound buffering of the runner's multiline package list.
 MAX_PACKAGE_LOG_BYTES = 1024 * 1024
+
+# The log stream can be cut by the API server or a proxy, e.g. after a long silence of the processor:
+# reconnect with these delays (the last one is repeated) until the Job ends.
+LOG_RECONNECT_DELAYS = (1, 2, 5, 10, 30)
+# Seconds of logs requested again on reconnection, on top of the disconnection time.
+LOG_RESUME_MARGIN = 5
+LOG_TIMESTAMP = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z")
 
 
 # Container waiting reasons that Kubernetes retries forever: fail the processing instead of waiting.
@@ -84,6 +92,74 @@ def _emit_pod_log(lines: list[str], job_tag: str):
     """Keep the original job tag for the SSE log handler."""
     message = "\n".join(lines)
     pod_logger.info(message if job_tag in message else f"{job_tag} {message}")
+
+
+def _split_log_timestamp(line: str) -> tuple[str | None, str]:
+    """Split a Kubernetes timestamped log line into a sortable timestamp and the original line."""
+    stamp, separator, message = line.partition(" ")
+    match = LOG_TIMESTAMP.fullmatch(stamp)
+    if not separator or not match:
+        return None, line
+    # Kubernetes trims the trailing zeros of the nanoseconds: pad them to compare the timestamps as strings
+    return f"{match[1]}.{(match[2] or '').ljust(9, '0')}", message
+
+
+class _PodLogCursor:
+    """Position in the runner logs, to resume a log stream without relaying a line twice."""
+
+    def __init__(self):
+        self.last_timestamp: str | None = None
+        self.last_received = 0.0
+
+    def since_seconds(self) -> int | None:
+        """Logs to request again: all of them first, then from shortly before the last received line."""
+        if not self.last_timestamp:
+            return None
+        return max(1, int(time.monotonic() - self.last_received) + LOG_RESUME_MARGIN)
+
+    def read(self, raw_line: str) -> str | None:
+        """Return the line without its timestamp, or None if it was already read."""
+        timestamp, line = _split_log_timestamp(raw_line)
+        if timestamp and self.last_timestamp and timestamp <= self.last_timestamp:
+            return None
+        self.last_timestamp = timestamp or self.last_timestamp
+        self.last_received = time.monotonic()
+        return line
+
+
+class _PodLogGrouper:
+    """Forward runner log lines, grouping the multiline package list into a single log."""
+
+    def __init__(self, job_tag: str):
+        self.job_tag = job_tag
+        self.package_lines: list[str] = []
+        self.package_bytes = 0
+
+    def add(self, line: str):
+        """Forward a line, or buffer it while it belongs to the package list."""
+        size = len(line.encode("utf-8")) + 1
+        if (
+            self.package_lines
+            and _is_package_log_line(line, first=len(self.package_lines) == 1)
+            and self.package_bytes + size <= MAX_PACKAGE_LOG_BYTES
+        ):
+            self.package_lines.append(line)
+            self.package_bytes += size
+            if line.strip() == "]":
+                self.flush()
+            return
+        self.flush()
+        if self.job_tag in line and line.endswith("Python package versions:"):
+            self.package_lines.append(line)
+            self.package_bytes = size - 1
+            return
+        _emit_pod_log([line], self.job_tag)
+
+    def flush(self):
+        """Forward the buffered package list lines."""
+        if self.package_lines:
+            _emit_pod_log(self.package_lines, self.job_tag)
+            self.package_lines.clear()
 
 
 @dataclass
@@ -328,6 +404,7 @@ class ProcessingJobLauncher:
             ProcessingJobError: the Job failed, was deleted, or its pod cannot start.
         """
         log_thread: threading.Thread | None = None
+        stop_logs = threading.Event()
         observed_pod = None
         running_pod = None
         try:
@@ -343,7 +420,7 @@ class ProcessingJobLauncher:
                     logger.info(f"[JOB:{job_id}] Kubernetes pod {running_pod!r} is Running")
 
                 if log_thread is None:
-                    log_thread = self._start_log_thread(pod, job_id)
+                    log_thread = self._start_log_thread(pod, job_id, stop_logs)
 
                 if job.status.succeeded:
                     return self._conversion_result(pod) if conversion else str({})
@@ -354,6 +431,7 @@ class ProcessingJobLauncher:
             # Let the last log lines arrive before the job status changes
             if log_thread:
                 log_thread.join(timeout=30)
+            stop_logs.set()
 
     @staticmethod
     def _conversion_result(pod: Any) -> str:
@@ -381,11 +459,11 @@ class ProcessingJobLauncher:
                 raise ProcessingJobError(f"Kubernetes Job {name!r} was deleted") from error
             raise
 
-    def _start_log_thread(self, pod: Any, job_id: str) -> threading.Thread | None:
+    def _start_log_thread(self, pod: Any, job_id: str, stop: threading.Event) -> threading.Thread | None:
         """Start relaying logs once the pod has started."""
         if not pod or pod.status.phase not in ("Running", "Succeeded", "Failed"):
             return None
-        thread = threading.Thread(target=self._relay_logs, args=(pod.metadata.name, job_id), daemon=True)
+        thread = threading.Thread(target=self._relay_logs, args=(pod.metadata.name, job_id, stop), daemon=True)
         thread.start()
         return thread
 
@@ -435,44 +513,44 @@ class ProcessingJobLauncher:
                 self._delete(name, ignore_errors=True)
                 raise ProcessingJobError(f"Kubernetes Job {name!r} cannot start: {describe_pod_failure(pod)}")
 
-    def _relay_logs(self, pod_name: str, job_id: str):
-        """Send the runner log lines to the job log stream."""
+    def _relay_logs(self, pod_name: str, job_id: str, stop: threading.Event | None = None):
+        """Send the runner log lines to the job log stream, reconnecting until the container ends."""
         job_tag = f"[JOB:{job_id}]"
-        package_lines: list[str] = []
-        package_bytes = 0
-
+        stop = stop or threading.Event()
+        grouper = _PodLogGrouper(job_tag)
+        cursor = _PodLogCursor()
+        failures = 0
         try:
-            for line in watch.Watch().stream(
-                self.core.read_namespaced_pod_log,
-                name=pod_name,
-                namespace=self.settings.namespace,
-                container=CONTAINER_NAME,
-                follow=True,
-            ):
-                if (
-                    package_lines
-                    and _is_package_log_line(line, first=len(package_lines) == 1)
-                    and package_bytes + len(line.encode("utf-8")) + 1 <= MAX_PACKAGE_LOG_BYTES
-                ):
-                    package_lines.append(line)
-                    package_bytes += len(line.encode("utf-8")) + 1
-                    if line.strip() == "]":
-                        _emit_pod_log(package_lines, job_tag)
-                        package_lines.clear()
-                    continue
-                if package_lines:
-                    _emit_pod_log(package_lines, job_tag)
-                    package_lines.clear()
-                if job_tag in line and line.endswith("Python package versions:"):
-                    package_lines.append(line)
-                    package_bytes = len(line.encode("utf-8"))
-                    continue
-                _emit_pod_log([line], job_tag)
-        except Exception:  # pylint: disable=broad-exception-caught
-            logger.exception(f"{job_tag} Failed to read the logs of pod {pod_name!r}")
+            while not stop.is_set():
+                try:
+                    for line in self._read_new_logs(pod_name, cursor):
+                        failures = 0
+                        grouper.add(line)
+                    return  # Kubernetes ends a followed log stream when the container terminates
+                except Exception as error:  # pylint: disable=broad-exception-caught
+                    if isinstance(error, ApiException) and getattr(error, "status", None) in (400, 404):
+                        return  # The pod or its container no longer exists
+                    delay = LOG_RECONNECT_DELAYS[min(failures, len(LOG_RECONNECT_DELAYS) - 1)]
+                    logger.warning(f"{job_tag} Log stream of pod {pod_name!r} interrupted ({error}), retry in {delay}s")
+                failures += 1
+                stop.wait(delay)
         finally:
-            if package_lines:
-                _emit_pod_log(package_lines, job_tag)
+            grouper.flush()
+
+    def _read_new_logs(self, pod_name: str, cursor: _PodLogCursor) -> Iterator[str]:
+        """Follow the runner logs from the cursor, skipping the lines already read."""
+        for raw_line in watch.Watch().stream(
+            self.core.read_namespaced_pod_log,
+            name=pod_name,
+            namespace=self.settings.namespace,
+            container=CONTAINER_NAME,
+            follow=True,
+            timestamps=True,
+            since_seconds=cursor.since_seconds(),
+        ):
+            line = cursor.read(raw_line)
+            if line is not None:
+                yield line
 
 
 def load_kubernetes_config():
