@@ -18,7 +18,7 @@ Convert a legacy product (safe format) product to Zarr format using EOPF.
 References:
 - EOPF documentation: https://cpm.pages.eopf.copernicus.eu/eopf-cpm/main/index.html
 
-Will run inside EOPF Dask cluster worker
+Runs in the CPM conversion Job, using the local threaded Dask scheduler.
 
 The Sentinel-1 IW/EW SLC products are written in the format expected by the S1 ARD processor, which is NOT
 compatible with the CPM 3.0.0 SLC model: see rs_dpr_service.s1_slc_s1ard_format.

@@ -124,10 +124,14 @@ notebook, use the notebooks of the `notebooks/init-dask-clusters` folder of
 
 For the investigations, two experimental configurations are available (see [DPR processors](index.md#experimental-configurations)):
 
-- **LocalCluster**: Dask Gateway creates a single worker, in which EOPF runs a Dask `LocalCluster`. No data is
-  exchanged with the scheduler, but the processing cannot be distributed on several workers.
-- **Local files**: the inputs are downloaded on the local disk of the worker, the processor reads and writes local
+- **LocalCluster**: EOPF creates its own scheduler and workers inside the driver Job. Processing is not submitted
+  to the Gateway workers and cannot span multiple nodes; driver and worker resources must fit in the Job pod.
+- **Local files**: the inputs are downloaded on the local disk of the driver, the processor reads and writes local
   files, and the outputs are uploaded to the object storage at the end.
+
+For IDE breakpoints, use the existing processor image outside the API/Job path and follow
+[Debug a processor locally](https://github.com/RS-PYTHON/rs-documentation/blob/develop/docs/developers/debug-processor.md).
+This does not require the old `localcluster` image containing rs-dpr-service.
 
 ### Resources consumed by the processor
 

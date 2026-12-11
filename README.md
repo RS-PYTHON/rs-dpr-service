@@ -31,7 +31,7 @@ the [rs-client-libraries](https://github.com/RS-PYTHON/rs-client-libraries).
     # Install the service and its dev dependencies in .venv/, from uv.lock (see https://docs.astral.sh/uv/)
     uv sync
     uv run pre-commit install
-    uv run pytest -m unit
+    uv run pytest
     ```
 
     [BlockBuster](https://github.com/cbornet/blockbuster) is enabled automatically during each test to detect

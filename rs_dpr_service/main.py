@@ -25,7 +25,6 @@ from string import Template
 from time import sleep
 from typing import Annotated
 
-import distributed
 import yaml
 from fastapi import APIRouter, FastAPI, Path
 from opentelemetry.trace import StatusCode
@@ -46,7 +45,11 @@ from starlette.status import (
 
 from rs_dpr_service.dask.call_dask import ClusterInfo
 from rs_dpr_service.jobs_table import Base
-from rs_dpr_service.openapi_validation import validate_request, validate_response
+from rs_dpr_service.openapi_validation import (
+    validate_request,
+    validate_response,
+)
+from rs_dpr_service.processing_job import ProcessingJobLauncher
 from rs_dpr_service.processors.conversion_processor import ConversionProcessor
 from rs_dpr_service.processors.eopf_processors import (
     CRIL0Processor,
@@ -69,7 +72,6 @@ from rs_dpr_service.utils.middlewares import (
     HealthMiddleware,
 )
 from rs_dpr_service.utils.runtime_blockbuster import init_blockbuster
-from rs_dpr_service.utils.settings import CANCEL_JOB
 
 # flake8: noqa: F401
 # DON'T REMOVE (needed for SQLAlchemy)
@@ -108,6 +110,8 @@ job_log_handler = JobLogHandler()
 job_log_handler.setLevel(logging.DEBUG)
 # Attach to the logger where dask_client.forward_logging sends worker logs
 logging.getLogger("rs_dpr_service.dask.call_dask").addHandler(job_log_handler)
+# Attach to both Job lifecycle logs and the child logger relaying its pod logs.
+logging.getLogger("rs_dpr_service.processing_job").addHandler(job_log_handler)
 
 
 class DatabaseJobFormatError(Exception):
@@ -246,7 +250,7 @@ async def app_lifespan(fastapi_app: FastAPI):
     init_blockbuster()
     logger.info("Starting up the application...")
     # Create jobs table
-    process_manager = init_db()
+    process_manager = await asyncio.to_thread(init_db)
 
     fastapi_app.state.process_manager = process_manager
     # fastapi_app.state.db_table = db.table("jobs")
@@ -539,10 +543,11 @@ async def get_jobs_endpoint(request: Request):
 async def delete_job_endpoint(request: Request, job_id=Annotated[str, Path(..., title="The ID of the job to delete")]):
     """Deletes a specific job from the database."""
 
-    # Send a dask distributed event for the cancellation of the job
-    cancel_event = distributed.Event(CANCEL_JOB.format(job_id=job_id))
-    if cancel_event.client:
-        cancel_event.set()
+    # Delete the processing Job: its pod receives SIGTERM and the runner stops EOPF
+    try:
+        await asyncio.to_thread(ProcessingJobLauncher().delete, job_id)
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception(f"Failed to delete the processing Kubernetes Job of job {job_id!r}")
 
     try:
         job = app.state.process_manager.get_job(job_id)

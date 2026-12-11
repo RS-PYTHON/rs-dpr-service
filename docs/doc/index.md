@@ -46,59 +46,183 @@ message contains the error details.
 
 ## How a processor is run
 
-![DPR processing sequence](../images/dask-eopf-logging-prefect.svg)
+EOPF processors and SAFE to Zarr conversions run in a dedicated Kubernetes Job, in both local and cluster modes.
+Dynamic tasktable retrieval and the runner's storage-access preflight still execute short operations on Dask
+workers; the processor driver itself no longer occupies a worker.
+The former EOPF Dask-task fallback and inline execution in rs-dpr-service have been removed.
+`DPR_PROCESSING_IN_KUBERNETES_JOB` is no longer used.
 
-EOPF payload validation runs in the worker before processing. DPR restores the worker's
-existing root logging handlers and level afterward, including when validation fails,
-so EOPF CLI logging configuration cannot permanently disable Dask log forwarding.
-Validation itself uses EOPF's console logging; processing logs resume forwarding after validation.
+EOPF payload validation runs in the driver before processing. DPR restores the driver's
+existing root logging handlers and level afterward, including when validation fails.
 
 Two kinds of Docker images are involved:
 
 | Image | Content | Role |
 |---|---|---|
-| `rs-dpr-service_py<python>-<dask>` | The web service. | Receives the requests, connects to the Dask cluster as a client, submits the processor run, stores the jobs in a PostgreSQL database, streams the logs. |
-| `dask/<processor>/k8s` | The DPR processor, EOPF CPM and their dependencies, plus the `rs_dpr_service` code sent to the workers. | The scheduler and workers of the Dask cluster of the processor, created through Dask Gateway (see [Dask images](https://github.com/RS-PYTHON/rs-workflow-env/blob/develop/docs/dask_images.md)). |
+| `rs-dpr-service_py<python>-<dask>` | The web service. | Receives requests, creates and monitors processing Jobs, stores their status in PostgreSQL and streams logs. |
+| `dask/<processor>/k8s` | The DPR processor, EOPF CPM and their dependencies, plus the standalone runner. | The driver Job and the Dask scheduler/workers (see [Dask images](https://github.com/RS-PYTHON/rs-workflow-env/blob/develop/docs/dask_images.md)). |
+
+### Execution in a Kubernetes Job
+
+rs-dpr-service creates one Kubernetes Job per EOPF execution, that runs the
+[standalone driver](#experimental-standalone-driver) and connects to the Dask cluster of the processor as a client.
+SAFE to Zarr conversions use the same launcher and template, but run locally in a CPM Job, without submitting
+tasks to the Gateway cluster (see [SAFE to Zarr conversion](#safe-to-zarr-conversion)).
 
 ```mermaid
 flowchart LR
-    flow["Prefect flow<br/>process-generic"]
-    gateway["Envoy Gateway"]
-    dpr["rs-dpr-service pod<br/>(Dask client)"]
+    dpr["rs-dpr-service pod"]
+    job["Job pod: eopf_runner<br/>(EOPF main code, Dask client)"]
     subgraph cluster["Dask cluster of the processor"]
         scheduler["Dask scheduler"]
-        main["Dask worker:<br/>EOPF main code<br/>(eopf trigger, its own Dask client)"]
-        workers["Dask workers:<br/>processing unit tasks"]
+        workers["Dask workers"]
     end
-    s3[("Object storage")]
-    flow -- "POST /dpr/processes/{processor}/execution" --> gateway --> dpr
-    dpr -- "1. submit one task" --> scheduler --> main
-    main -- "2. submit the processing tasks" --> scheduler
-    scheduler --> workers
-    workers -- "read inputs, write outputs" --> s3
+    dpr -- "1. create Job + token secret" --> job
+    dpr -. "2. Job status, Pod logs" .-> job
+    job -- "3. processing tasks" --> scheduler --> workers
 ```
 
-1. rs-dpr-service connects to the Dask cluster of the processor and submits a single task, that runs the EOPF
-   triggering command (`eopf trigger` with the payload file) in a sub-process of a Dask worker, and forwards its
-   logs. Before running the command, this task prepares the payload file (see [Payload file](#payload-file)).
-2. EOPF reads the payload file and runs the processing units of the processor: it submits their tasks to the same
-   Dask cluster, that distributes them on its workers. The workers read the inputs and write the outputs directly
-   in the object storage.
+1. rs-dpr-service looks up the Dask cluster through Dask Gateway, without connecting to it, and uses its `image`
+   option as the Job image: newly started driver Pods and workers use the same configured image. Use immutable image
+   tags or digests to ensure they resolve to the same image version.
+2. It builds the Job from the `template` of `config/processing_job.yaml` (or of the file given by
+   `DPR_PROCESSING_JOB_CONFIG`). The request values are set in the parsed manifest, never substituted in the YAML
+   text. All processors use the runner container resources from the template: requests of `500m` CPU / `16Gi`
+   memory and limits of `1` CPU / `16Gi` memory by default. Change
+   `template.spec.template.spec.containers[name=eopf-runner].resources` to override them for all processors.
+   The former top-level `resources` mapping by processor is no longer supported; move custom values into the
+   template before upgrading. In Helm, the template is configured through `processingJob.config`.
+3. The JupyterHub token of the request, or the local Gateway's basic-auth credentials, goes in a Secret created for
+   the Job and owned by it, so that Kubernetes deletes it with the Job. The S3 credentials come from the existing
+   Secret named by `DPR_PROCESSING_JOB_S3_SECRET`.
+4. rs-dpr-service polls the Job status every `DPR_PROCESSING_JOB_POLL_SECONDS` seconds (default 5) and relays the
+   Pod logs to the job logs. The stream includes Kubernetes Job creation and the first observed Pod phase,
+   followed by `Running` if observed; a short-lived Pod may already have finished at the first poll.
+   `Running` is the Kubernetes Pod phase, not a readiness or processor-start guarantee. The runner's Python package
+   list is grouped into one log entry when complete; other output is forwarded immediately. It reports an explicit
+   error for an OOM-killed driver or an image pull error.
+5. The cancellation (`DELETE /dpr/jobs/{job_id}`) deletes the Job: the runner receives SIGTERM and stops EOPF.
 
-In a typical Dask architecture, the main code that submits the tasks runs on the client side, i.e. in the
-rs-dpr-service pod. Here it runs on a worker of the Dask cluster, because the EOPF main code needs too many resources
-(memory, processor dependencies) to run in the web service.
+| Environment variable | Default | Description |
+|---|---|---|
+| `DPR_PROCESSING_JOB_NAMESPACE` | `processing` | Namespace of the Jobs. |
+| `DPR_PROCESSING_JOB_S3_SECRET` | (required) | Secret with the `S3_ACCESSKEY` and `S3_SECRETKEY` keys. |
+| `DPR_PROCESSING_JOB_CONFIG` | `config/processing_job.yaml` | Job template, including shared driver resources. |
+| `DPR_PROCESSING_JOB_POLL_SECONDS` | `5` | Job status polling period. |
 
-The task that runs the EOPF main code only waits for its sub-process, so it calls the Dask
-[`secede()`](https://distributed.dask.org/en/stable/task-launch.html) function at its start: it leaves the thread pool
-of the worker, and all the threads of the worker stay available for the processing tasks. Otherwise, as many
-concurrent jobs as threads in the cluster would hold all the threads, and wait forever for their processing tasks.
+The service account of rs-dpr-service needs, in the Job namespace: `create` and `delete` on `jobs`, `get` on
+`jobs/status`, `create`, `patch` and `delete` on `secrets`, `list` on `pods` and `get` on `pods/log`. The
+rs-dpr-service Helm chart always creates these permissions. The former `processingJob.enabled` switch has been removed.
 
-The cancellation of a job sets a Dask event that makes the worker kill the EOPF sub-process.
+The per-run monitor is an in-process background task; restarting rs-dpr-service does not currently resume monitoring
+an existing Kubernetes Job. The shared template does not set a default start timeout or execution deadline, and
+namespace quotas and node placement are deployment responsibilities. Cancellation uses background Job deletion;
+the endpoint currently logs Kubernetes deletion errors but still deletes the OGC job record, and a cancellation
+before Job creation can race with submission. Pod log streaming does not currently reconnect after an interrupted
+Kubernetes stream. Job submission is not an idempotent retry protocol: on a create or owner-patch error the service
+attempts to delete the Job and Secret, including after an ambiguous API timeout. Plan operations and retries with
+these limitations in mind.
+
+The separate tasktable endpoint still creates a Dask client and uploads worker-side Python code; it therefore still
+requires compatible Python/Dask versions and forwards service environment settings to workers. The driver's
+worker storage checks also submit the payload and storage options as Dask task arguments. Job Secrets avoid
+serializing the JupyterHub token in the processor driver task, but do not remove all Dask-side credential exposure.
+
+#### Manual test on an existing installation
+
+The manual RBAC manifest in `rs_dpr_service/dask/test_service_account.yaml` targets the
+`rs-dpr-service-py-3-13-18-dask-2026-7-1` Deployment in namespace `processing`.
+It creates the ServiceAccount, Role and RoleBinding, but does not modify the Deployment.
+With a service image containing the Job launcher already deployed, run from the repository root:
+
+```shell
+kubectl apply -f rs_dpr_service/dask/test_service_account.yaml
+kubectl patch deployment rs-dpr-service-py-3-13-18-dask-2026-7-1 -n processing --type=strategic -p '{
+  "spec": {"template": {"spec": {
+    "serviceAccountName": "rs-dpr-service-py-3-13-18-dask-2026-7-1",
+    "automountServiceAccountToken": true,
+    "containers": [{
+      "name": "rs-dpr-service-py-3-13-18-dask-2026-7-1",
+      "env": [
+        {"name": "DPR_PROCESSING_JOB_NAMESPACE", "value": "processing"},
+        {"name": "DPR_PROCESSING_JOB_S3_SECRET", "value": "rs-dpr-service-py-3-13-18-dask-2026-7-1-obs"}
+      ]
+    }]
+  }}}
+}'
+kubectl rollout status deployment/rs-dpr-service-py-3-13-18-dask-2026-7-1 -n processing --timeout=180s
+```
+
+The explicit Pod-level `automountServiceAccountToken: true` overrides the ServiceAccount default (`false`).
+These manual Deployment changes may be overwritten by Helm/GitOps; use the chart configuration for a lasting setup.
+
+### Experimental standalone driver
+
+The experimental `rs_dpr_service.runner.eopf_runner` module prepares the payload and starts EOPF outside a Dask
+worker. The rs-workflow-env Dask base image build includes it in both `k8s` and `local` images; these base images
+and their derived processor images must be rebuilt before use. rs-dpr-service runs it in Kubernetes Jobs (see
+[Execution in a Kubernetes Job](#execution-in-a-kubernetes-job)). Its entry point is:
+
+```shell
+python -m rs_dpr_service.runner.eopf_runner
+```
+
+The Job must supply these non-empty environment variables:
+
+- `JOB_ID`, `PROCESSOR_NAME`;
+- `S3_CONFIG_DIR`, `PAYLOAD_SUBPATH`, `S3_REPORT_DIR`: configuration directory, payload path relative to it, and
+  report destination;
+- `S3_ACCESSKEY`, `S3_SECRETKEY`, `S3_ENDPOINT`, `S3_REGION`: access to the configuration and report storage;
+- `DASK_GATEWAY_ADDRESS`, `DASK_CLUSTER_INSTANCE`, `DASK_CLUSTER_LABEL`;
+- `JUPYTERHUB_API_TOKEN`, or `LOCAL_DASK_USERNAME` and `LOCAL_DASK_PASSWORD` when `RSPY_LOCAL_MODE` is enabled.
+
+Supply credentials through a secret, not through the container command or image. Optional `TRACEPARENT`,
+`TRACESTATE`, `TEMPO_ENDPOINT` and other OpenTelemetry environment variables propagate tracing. The payload must
+contain its actual product storage options, not the masked version displayed in a Prefect artifact. The runner
+reports masked credentials as an error instead of assuming all products use the configuration bucket's credentials.
+It forwards SIGTERM to EOPF, forwards EOPF output to the Pod logs, and reports a nonzero exit on failure or
+cancellation. For a local configuration directory, the runner modifies the payload in place.
+
+The manual prototype in `rs_dpr_service/dask/test_job.yaml` invokes this module directly. It uses the Pod UID
+as `JOB_ID` and includes it in the S3 report destination to keep execution reports separate. Before deploying,
+check the processor image tag, existing Dask cluster instance, configuration location and Kubernetes secret.
+The secret must supply `S3_ACCESSKEY`, `S3_SECRETKEY` and `JUPYTERHUB_API_TOKEN`.
+Unlike the old inline prototype, this Job does not replace masked product credentials: the payload stored in S3
+must be the original, unmasked payload. Never commit that credential-bearing payload.
+
+```shell
+kubectl create -f rs_dpr_service/dask/test_job.yaml
+kubectl logs -n processing -f job/test-job
+kubectl wait -n processing --for=condition=complete job/test-job --timeout=30m
+```
+
+The runner downloads the configuration, prepares credentials and the Dask context, launches EOPF and uploads
+reports. The Job's success/failure reflects the runner exit status; it does not create an OGC job record.
+For a subsequent execution, delete the previous Job only after it has finished, then create it again.
+Check `kubectl describe job -n processing test-job` and Pod logs if the completion wait times out.
+
+The base image build copies the runner plus `dask/__init__.py`, `dask/storage_access_check.py`,
+`utils/runtime.py`, `utils/settings.py`, `utils/logging.py`,
+`utils/init_opentelemetry.py` and its dependency `utils/probes.py`, preserving the `rs_dpr_service` package layout.
+This reuses the service helpers
+without installing the service and its database dependencies. `runner/runner_requirements.txt` lists the runtime
+dependencies, including FastAPI and the instrumentation modules imported by the shared OpenTelemetry helper.
+EOPF, the processor and `opentelemetry-instrumentation-eopf` remain supplied by the derived processor image;
+Python, Dask and Gateway versions remain controlled by the image build. Do not install the full service wheel
+in the processor image: its dependency constraints can replace the processor's Python/Dask environment.
+
+#### Local debugging with breakpoints
+
+Follow [Debug a processor locally](https://github.com/RS-PYTHON/rs-documentation/blob/develop/docs/developers/debug-processor.md)
+to mount a processor checkout in its existing image and use VS Code.
+The tutorial reuses `ProcessorCaller` for preparation, then calls `EORunner` directly with a single-process
+`LocalCluster`. Launching the normal runner module instead starts EOPF in a subprocess.
+This replaces the old inline execution in rs-dpr-service and does not require a `localcluster` service image.
+It is a manual debug session, not an API job or a test of production concurrency.
 
 ### Payload file
 
-The payload files follow the format of EOPF CPM v3. Before triggering the processor, the Dask worker:
+The payload files follow the format of EOPF CPM v3. Before triggering the processor, the driver runner:
 
 - writes the Dask cluster to use in the `context_managers` section of the payload, with the
   `eopf.dask_utils.dask_context_manager.DaskContext` context manager (Dask Gateway address, cluster instance and
@@ -107,7 +231,17 @@ The payload files follow the format of EOPF CPM v3. Before triggering the proces
   variables for the processor: `S3_KEY`, `S3_SECRET`, `S3_URL`, `S3_REGION`, and `S3_SECRETS_JSON_BASE64` that
   defines the `s3input` alias. All the input products must use the same credentials,
 - checks that the processor can access its products, so that an access problem stops the job before the processing
-  instead of after it. The checks run on the Dask worker, where the processor runs: they see the disks mounted on the
+  instead of after it. The checks run first in the driver, then as ordinary tasks pinned to each currently active
+  Gateway worker, not on their async event loops. The runner waits up to 60 seconds for at least one worker.
+  This temporary connection neither scales nor shuts down the existing cluster. Failures prevent EOPF from starting.
+  With the experimental `local_cluster` configuration, only the driver is checked: its workers use the same pod
+  filesystem and environment. These checks do not guarantee access from workers added or replaced later.
+  Product paths must be accessible in both the driver and worker environments; a local file copied only into the
+  driver is not shared with Gateway workers. Workflow-step `parameters.temporary_path` is checked only on the
+  Gateway workers: processors such as S3L0 use it to stage chunks in distributed tasks, and the driver need not
+  mount that directory. With `local_cluster`, it is checked in the Job pod instead. This exception does not apply
+  to output products or EOPF's `general_configuration` temporary folders.
+  The checks see the disks mounted on the
   worker and the files of its image (e.g. `/opt/dask-l0/s3_adf_l0cfg.json` of the L0 processors). The environment
   variables of the paths are expanded and all the problems found are reported together:
     - on S3, with the credentials and the endpoint given to the processor in the payload (`storage_options` of each
@@ -129,9 +263,41 @@ The payload files follow the format of EOPF CPM v3. Before triggering the proces
 ## SAFE to Zarr conversion
 
 The `conv_safe_zarr` process converts a legacy SAFE product to Zarr with the EOPF `convert` function, on the
-`cpm3` Dask cluster (CPM 3.1.0rc4, with the SAFE reader of eopf-safe 1.0.0rc1). The conversion runs in a subprocess of a Dask worker
-([safe_to_zarr.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/safe_to_zarr.py)): the
-SAFE product is downloaded to the worker, converted locally, then the Zarr product is uploaded to the bucket.
+image selected by the `cpm3` Gateway cluster (CPM 3.1.0rc4, with the SAFE reader of eopf-safe 1.0.0rc1).
+The service only queries Gateway for the image; no conversion task occupies or connects to a Gateway worker.
+The existing cluster selection parameters remain unchanged.
+
+The Job runs `python -u -m rs_dpr_service.runner.conversion_runner`, which launches
+[safe_to_zarr.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/safe_to_zarr.py)
+in a subprocess. The SAFE product and target Zarr are staged locally, then the Zarr product is uploaded to S3.
+EOPF uses its local threaded Dask scheduler, with `DASK_NUM_WORKERS=1` by default to avoid loading several large
+measurement TIFFs simultaneously. A value set in the Job template is preserved.
+
+The service sets `JOB_ID`, `INPUT_SAFE_PATH`, `OUTPUT_ZARR_DIR_PATH` and `ZARR_FORMAT` (default `2`)
+in the runner environment; the API still accepts `input_safe_path`, `output_zarr_dir_path` and
+`zarr_format`. The existing S3 environment variables are supplied by the Job configuration and Secret.
+The output name remains `<SAFE basename before its first dot>.zarr` under the requested target directory.
+
+- **Resources and disk:** conversions use the shared Job template, including its default `16Gi` memory limit,
+  CPU settings, volumes, scheduling and deadlines. These resources now cover the whole conversion, not just
+  orchestration. Provision enough temporary disk for the SAFE and Zarr together; an in-memory `emptyDir` also
+  counts toward the pod memory limit. To move staging, mount a disk-backed volume and set `TMPDIR` in the
+  `eopf-runner` container of the template. Measure a representative full product before increasing concurrency.
+- **Credentials:** the Job uses `DPR_PROCESSING_JOB_S3_SECRET`, not credentials serialized in a Dask task.
+  No JupyterHub token or local Gateway credentials are passed to conversion Jobs.
+- **Status, logs and cancellation:** the usual Job monitoring and pod logs are used. Deleting the OGC job deletes
+  the Kubernetes Job; SIGTERM is forwarded to the conversion subprocess. Container OOM failures are diagnosed
+  by the same launcher as processor failures. Blocking S3 preflight checks run outside the API event loop.
+- **Result:** the existing JSON result (`message`, `eopf_version`, `safe_uri`, `zarr_uri`, plus any
+  `product_format` and `warning`) is written to `/dev/termination-log` before successful exit, then persisted
+  as the OGC job message. It is not parsed from logs. Kubernetes limits this file to **4096 bytes**; the runner
+  explicitly fails for an oversized result, and the service rejects missing, malformed or incomplete results.
+  The produced data may already exist if persisting the result fails; check the target before retrying.
+
+**Upgrade order:** rebuild the Dask base images with the matching rs-dpr-service runner sources, rebuild both
+`cpm3/k8s` and `cpm3/local`, then recreate/select the CPM Gateway cluster using the new image before deploying
+the updated service. Existing CPM images do not contain the conversion entrypoint. No new Helm value or RBAC
+permission is required beyond those already used for processor Jobs.
 
 ### Sentinel-1 SLC products: S1 ARD format
 
@@ -219,96 +385,62 @@ file of rs-workflow-env.
 For tests and debugging, the request body can contain an `experimental_config` section (see
 [settings.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/settings.py)):
 
-- `local_cluster`: run the processor with a Dask `LocalCluster` created by EOPF inside a single worker of the Dask
-  cluster (or, in local mode, inside the `ghcr.io/rs-python/dask/<processor>/localcluster` container, which contains
-  both rs-dpr-service and the processor and allows to put breakpoints in the EOPF and processor code). By default,
+- `local_cluster`: run the processor with a Dask `LocalCluster` created by EOPF inside the driver Job. By default,
   the `LocalCluster` has one worker per CPU, with 10 GiB of memory and a single thread per worker. It can also be
   enabled for all the jobs with the `DPR_LOCAL_CLUSTER=true` environment variable of rs-dpr-service,
 - `local_files`: with a `LocalCluster`, download the inputs from the object storage to a local folder, run the
   processor on the local files, then upload the outputs.
+
+The old `localcluster` image and inline service execution are not needed for these options.
+For single-process IDE debugging, see [Local debugging with breakpoints](#local-debugging-with-breakpoints).
+The tutorial's `processes=False` override is applied directly to the prepared EOPF context; it is not currently
+exposed by `experimental_config.local_cluster` in API requests.
 
 ## Detect blocking calls with BlockBuster
 
 rs-dpr-service is an asynchronous service (FastAPI, one event loop per process). A blocking call made from the event
 loop (file or network I/O, `time.sleep`, a synchronous database or HTTP client, waiting for a thread lock...) freezes
 **all** the requests of the service until it returns, including the health probes.
-[BlockBuster](https://github.com/cbornet/blockbuster) detects these calls: it patches the blocking functions of the
-Python standard library (`time.sleep`, `os.*`, `open` and `io` reads and writes, `socket`, `ssl`, `sqlite3`,
-`threading.Lock.acquire`...) and raises a `BlockingError` when one of them is called from a thread that runs an event
-loop. The same calls are allowed from the other threads: in a function run with `asyncio.to_thread`, in a synchronous
-(`def`) endpoint, in a thread pool...
+[BlockBuster](https://github.com/cbornet/blockbuster) detects these calls: it patches blocking functions of the
+Python standard library and raises a `BlockingError` when one of them is called from a thread running an event loop.
+The same calls are allowed in other threads, for example in `asyncio.to_thread` or a synchronous endpoint.
 
 ### Where it is enabled
 
 | Where | How | Code |
 |---|---|---|
-| Unit tests | Always: the autouse `blockbuster` fixture (`blockbuster_ctx`) of [tests/conftest.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/tests/conftest.py) activates it during each test. | `tests/conftest.py` |
-| Local mode ([rs-demo](https://github.com/RS-PYTHON/rs-demo)) and debug Docker images | `init_blockbuster()` is called from the lifespan of the application. It activates BlockBuster only if **`RSPY_LOCAL_MODE` and `INSTALLED_BLOCKBUSTER` are both true**. | [`runtime_blockbuster.py`](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/runtime_blockbuster.py) |
-| Demo tests of the CI | `test-rs-demo.sh` of rs-demo greps the logs of every service and fails if it finds a `BlockingError: Blocking call to ...`, even if all the notebooks succeeded. | [test-rs-demo.sh](https://github.com/RS-PYTHON/rs-demo/blob/develop/test-rs-demo.sh) |
+| Unit tests | The autouse `blockbuster` fixture (`blockbuster_ctx`) activates it during each test. | [tests/conftest.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/tests/conftest.py) |
+| Local mode ([rs-demo](https://github.com/RS-PYTHON/rs-demo)) and debug Docker images | The application lifespan activates it only if **`RSPY_LOCAL_MODE` and `INSTALLED_BLOCKBUSTER` are both true**. | [runtime_blockbuster.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/runtime_blockbuster.py) |
+| Demo tests of the CI | The rs-demo test script checks service logs for `BlockingError`. | [test-rs-demo.sh](https://github.com/RS-PYTHON/rs-demo/blob/develop/test-rs-demo.sh) |
 
-**It is disabled in production.** BlockBuster is a `debug` dependency group of `pyproject.toml` (also part of `dev`),
-not a dependency of the service:
-
-- The [Dockerfile](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/.github/Dockerfile) installs it (and its
-  dependency `forbiddenfruit`) only in the `debug-true` stage, built when `DEBUG_MODE=true`, from the
-  `requirements-debug.txt` file that the CI exports from `uv.lock` (`uv export --only-group debug`, pinned versions and
-  hashes, wheels only). This stage also sets `INSTALLED_BLOCKBUSTER=true`.
-- The CI builds debug images for the branches, but not for the git tags: the release images that are deployed on the
-  clusters don't contain BlockBuster.
-- Even in a debug image, `init_blockbuster()` does nothing if `RSPY_LOCAL_MODE` is false (which is the case on the
-  clusters), and BlockBuster is only imported when it is activated: there is no overhead and no behaviour change.
+BlockBuster is a `debug` dependency group (also included in `dev`), not a production dependency. The debug Docker
+stage installs it from the pinned `requirements-debug.txt` exported by CI, and sets `INSTALLED_BLOCKBUSTER=true`.
+It is not imported or activated in production or when local mode is disabled.
 
 ### The errors
 
 | Error | Meaning | What to do |
 |---|---|---|
-| `blockbuster.BlockingError: Blocking call to <function>`, e.g. `io.TextIOWrapper.read`, `os.stat`, `socket.socket.connect`, `time.sleep`, `threading.Lock.acquire` | The most common error. The traceback shows which of our functions called the blocking function from the event loop. | Fix the code (see below). |
-| `--- Logging error ---` followed by a `BlockingError` traceback and a `Call stack:` section, in the service logs | A `BlockingError` raised inside a logging handler: Python `logging` doesn't raise exceptions from the handlers, it prints them. The service keeps running, but it is still a blocking call. The `Call stack:` shows where the log was emitted. | Fix the log handler or the code that blocks (see the traceback). Flushing stdout and stderr is already allowed. |
-| An unexpected `500` response, a failed job or a failed assertion, without any `BlockingError` in the test output | The `BlockingError` was raised, then caught by an `except Exception` (or by the framework), and replaced by another error. | Look for `BlockingError` in the captured logs and in the `__context__` / `__cause__` of the exception, or temporarily narrow the `except`. |
-| `BlockingError` raised from a background thread that runs its own event loop (Dask `LocalCluster`, `dask-gateway`, `distributed.Client`...) | The blocking call is in a dependency, in an event loop that is not the one of the service. | Run the call in a thread if it is ours, otherwise allow it (see below) or call `blockbuster.deactivate()` in the test. |
-| `KeyError: 'xxx'` from `checker.functions["xxx"]` | The name of the function given to BlockBuster doesn't exist. See the `checker.functions` keys. | Use the exact name, e.g. `io.TextIOWrapper.read`. |
+| `blockbuster.BlockingError: Blocking call to <function>` | The traceback identifies a blocking call from an event loop. | Fix the code as described below. |
+| `--- Logging error ---` followed by a `BlockingError` traceback | A logging handler caught a blocking error and printed it rather than raising it. | Check the traceback and call stack. |
+| An unexpected error without a `BlockingError` in the test output | The blocking error may have been caught and replaced. | Check captured logs and exception causes. |
+| `BlockingError` in a dependency's background event loop | The blocking call may be outside the service event loop, for example in Dask. | Allow the specific dependency call, or deactivate BlockBuster for a test using a real local cluster. |
+| `KeyError` from `checker.functions` | The requested function name does not exist. | Check the exact names in `checker.functions`. |
 
 ### How to fix a blocking call
 
-The usual fix is to run the blocking function in a thread, to keep the event loop free. For example, the task tables
-are read from files:
+Run blocking work in a thread using `asyncio.to_thread`, use an asynchronous library, or declare an endpoint with
+`def` so FastAPI runs it in a thread pool. For example, the static processor tasktables are read in a thread:
 
 ```python
-import asyncio
-import json
-
-def _read_tasktable(filename: str) -> dict:
-    with open(CONFIG_DIR / filename, encoding="utf-8") as f:
-        return json.load(f)
-
-class S1L0Processor(GenericProcessor):
-    async def get_tasktable(self):
-        # Before: BlockingError: Blocking call to io.TextIOWrapper.read
-        # return _read_tasktable("TaskTable_S1_L0_generated_by_rs_python_v1.json")
-
-        # After
-        return await asyncio.to_thread(_read_tasktable, "TaskTable_S1_L0_generated_by_rs_python_v1.json")
+async def _load_tasktable(filename: str) -> dict:
+    return await asyncio.to_thread(_read_tasktable, filename)
 ```
 
-The other solutions are:
-
-- use an asynchronous library (`httpx.AsyncClient`, `aiofiles`...) instead of a synchronous one,
-- declare the endpoint with `def` instead of `async def` if it doesn't need `await`: FastAPI runs it in a thread pool.
-
-If the call cannot be fixed and is harmless (called once per process, in a dependency...), allow it explicitly for the
-function that does it, in
-[`runtime_blockbuster.py`](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/runtime_blockbuster.py),
-with a comment that explains why:
-
-```python
-# The distributed Client checks the versions in its own event loop thread. Python gets the processor name
-# (platform.uname().processor) once per process with a subprocess: 'uname -p'.
-for function in checker.functions.values():
-    function.can_block_in("platform.py", "from_subprocess")
-```
-
-To find which blocking calls a change introduces, run the unit tests (`uv run pytest -m unit`), then the demo tests in
-[local mode](https://github.com/RS-PYTHON/rs-demo/blob/develop/docs/local-mode.md) and search the logs of the services
+If a call cannot be fixed and is harmless, allow it explicitly for the function that makes it in
+[runtime_blockbuster.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/utils/runtime_blockbuster.py),
+with a comment explaining why. Run the relevant tests and the
+[local mode](https://github.com/RS-PYTHON/rs-demo/blob/develop/docs/local-mode.md) demo tests, then search service logs
 for `BlockingError`.
 
 ## Integrate a new processor

@@ -23,6 +23,7 @@ from dask.distributed import (  # LocalCluster,
 )
 from dask_gateway import Gateway, GatewayCluster
 from dask_gateway.auth import BasicAuth, JupyterHubAuth
+from dask_gateway.client import ClusterReport
 from distributed.client import TOPIC_PREFIX_FORWARDED_LOG_RECORD
 from opentelemetry.trace import StatusCode
 
@@ -75,11 +76,33 @@ class DaskClusterHandler:  # pylint: disable=too-few-public-methods
         self.dask_gateway_address = os.environ[local_mode_address] if LOCAL_MODE else cluster_info.dask_gateway_address
         self.cluster: GatewayCluster
 
+    def resolve_cluster(self) -> ClusterReport:
+        """
+        Find the target cluster on the Dask Gateway, without creating a Dask client.
+
+        Fills cluster_info.cluster_instance when only the cluster label was given.
+
+        Returns:
+            The Gateway report of the cluster, which contains its options (e.g. the worker image).
+        """
+        gateway, report = self._find_cluster()
+        gateway.close()
+        return report
+
     def _connect_to_cluster(self):
         """
         Handles the first part of setup_dask_connection.
         See there for details.
         """
+        gateway, _ = self._find_cluster()
+        self.cluster = gateway.connect(self.cluster_info.cluster_instance)
+        if not self.cluster:
+            logger.exception("Failed to create the cluster")
+            raise RuntimeError("Failed to create the cluster")
+        logger.info(f"Successfully connected to the {self.cluster_info.cluster_label!r} dask cluster")
+
+    def _find_cluster(self) -> tuple[Gateway, ClusterReport]:
+        """Connect to the gateway and return the report of the target cluster."""
         cluster_label = self.cluster_info.cluster_label
 
         # Connect to the gateway and get the list of the clusters
@@ -135,11 +158,10 @@ class DaskClusterHandler:  # pylint: disable=too-few-public-methods
                 if not self.cluster_info.cluster_instance:
                     raise IndexError(f"Dask cluster with 'cluster_name'={cluster_label!r} was not found.")
 
-            self.cluster = gateway.connect(self.cluster_info.cluster_instance)
-            if not self.cluster:
-                logger.exception("Failed to create the cluster")
-                raise RuntimeError("Failed to create the cluster")
-            logger.info(f"Successfully connected to the {cluster_label!r} dask cluster")
+            report = next((cluster for cluster in clusters if cluster.name == self.cluster_info.cluster_instance), None)
+            if report is None:
+                raise IndexError(f"Dask cluster instance {self.cluster_info.cluster_instance!r} was not found.")
+            return gateway, report
 
         except KeyError as e:
             logger.exception(
