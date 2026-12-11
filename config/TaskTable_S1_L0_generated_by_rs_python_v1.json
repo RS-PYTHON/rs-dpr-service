@@ -368,15 +368,16 @@
             }
         ],
         "output": [
-            {"name": "S01HKMRAW", "type": "folder", "engine": "cpm_zarr", "writer_params": {"mode": "w"}},
-            {"name": "S01GPSRAW", "type": "folder", "engine": "cpm_zarr", "writer_params": {"mode": "w"}},
-            {"name": "S01AISRAW", "type": "folder", "engine": "cpm_zarr", "writer_params": {"mode": "w"}},
+            {"name": "S01HKMRAW", "type": "folder", "engine": "cpm_zarr", "writer_params": {"mode": "w", "use_obstore": true}},
+            {"name": "S01GPSRAW", "type": "folder", "engine": "cpm_zarr", "writer_params": {"mode": "w", "use_obstore": true}},
+            {"name": "S01AISRAW", "type": "folder", "engine": "cpm_zarr", "writer_params": {"mode": "w", "use_obstore": true}},
             {
                 "name": "S01SARISP",
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -384,7 +385,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -392,7 +394,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -400,7 +403,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -408,7 +412,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -416,7 +421,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -424,7 +430,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -432,7 +439,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -440,7 +448,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -448,7 +457,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -456,7 +466,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -464,7 +475,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -472,7 +484,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -480,7 +493,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -488,7 +502,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -496,7 +511,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -504,7 +520,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             },
             {
@@ -512,7 +529,8 @@
                 "type": "folder",
                 "engine": "cpm_zarr",
                 "writer_params": {
-                    "mode": "w"
+                    "mode": "w",
+                    "use_obstore": true
                 }
             }
         ]
