@@ -100,3 +100,29 @@ async def test_eopf_processors_get_tasktable_loads_the_expected_tasktable_file(
 
     load_tasktable.assert_called_once_with(expected_filename)
     assert result == expected_tasktable
+
+
+@pytest.mark.parametrize(
+    ("processor_cls", "output_count"),
+    [
+        (S1L0Processor, 21),
+        (S3L0Processor, 25),
+        (S3L1OLCIProcessor, 2),
+        (S3L2OLCIProcessor, 1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_tasktables_use_obstore_for_outputs(mocker, processor_cls, output_count):
+    """Zarr outputs use obstore unless overridden by the flow."""
+    processor = processor_cls(
+        db_process_manager=mocker.Mock(),
+        cluster_info=get_cluster_info(),
+    )
+
+    tasktable = await processor.get_tasktable()
+    outputs = {output["name"]: output for output in tasktable["io"]["output"]}
+
+    assert len(outputs) == output_count
+    for output in outputs.values():
+        assert output["engine"] == "cpm_zarr"
+        assert output["writer_params"]["use_obstore"] is True

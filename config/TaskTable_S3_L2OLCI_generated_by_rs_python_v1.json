@@ -197,7 +197,8 @@
         "engine": "cpm_zarr",
         "writer_params": {
           "mode": "w",
-          "compute": true
+          "compute": true,
+          "use_obstore": true
         }
       }
     ]
