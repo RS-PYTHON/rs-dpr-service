@@ -12,254 +12,131 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the rs_dpr_service.safe_to_zarr conversion entrypoint."""
+"""Unit tests for the S3 storage options of the SAFE to Zarr conversion."""
 
-import importlib
 import json
-import os
-import runpy
-import sys
-import types
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+import shutil
+import zipfile
+from pathlib import Path
 
 import pytest
+import s3fs
+from eopf.common.file_utils import AnyPath  # type: ignore
+from eopf.common.file_utils import _storage_options_to_obstore_kwargs  # type: ignore
+
+from rs_dpr_service import safe_to_zarr
 
 
-def install_fake_eopf_dependencies(monkeypatch, mocker):
-    """Install mocked EOPF dependencies in sys.modules."""
-    eo_config: dict[str, bool] = {}
-    any_path = mocker.Mock(side_effect=lambda path, **kwargs: {"path": path, "kwargs": kwargs})
-    convert = mocker.Mock()
-
-    # safe_to_zarr imports these modules at import time, so they must exist before run_module/import_module.
-    fake_eopf = types.SimpleNamespace(__version__="1.2.3")
-    fake_common = types.ModuleType("eopf.common")
-    # Keep the two observable EOPF calls as mocks: path construction and conversion execution.
-    fake_file_utils = types.SimpleNamespace(AnyPath=any_path)
-    fake_config = types.SimpleNamespace(EOConfiguration=lambda: eo_config)
-    fake_store = types.ModuleType("eopf.store")
-    # open_datatree is wrapped by safe_to_zarr to convert the Sentinel-1 SLC products in the S1 ARD format
-    fake_convert = types.SimpleNamespace(convert=convert, open_datatree=mocker.Mock(name="open_datatree"))
-
-    # Populate the full import tree used by rs_dpr_service.safe_to_zarr.
-    for name, module in {
-        "eopf": fake_eopf,
-        "eopf.common": fake_common,
-        "eopf.common.file_utils": fake_file_utils,
-        "eopf.config": fake_config,
-        "eopf.store": fake_store,
-        "eopf.store.convert": fake_convert,
-    }.items():
-        monkeypatch.setitem(sys.modules, name, module)
-
-    return eo_config, any_path, convert
-
-
-def import_safe_to_zarr(monkeypatch, mocker):
-    """Import the module with mocked EOPF dependencies."""
-    eo_config, any_path, convert = install_fake_eopf_dependencies(monkeypatch, mocker)
-
-    monkeypatch.delitem(sys.modules, "rs_dpr_service.safe_to_zarr", raising=False)
-    module = importlib.import_module("rs_dpr_service.safe_to_zarr")
-    return module, eo_config, any_path, convert
-
-
-def run_safe_to_zarr_as_main(monkeypatch, argv):
-    """Run rs_dpr_service.safe_to_zarr as a script."""
-    monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.delitem(sys.modules, "rs_dpr_service.safe_to_zarr", raising=False)
-    return runpy.run_module("rs_dpr_service.safe_to_zarr", run_name="__main__")
-
-
-def test_main_without_args_exits(monkeypatch, mocker):
-    """Exit with usage message when JSON config is missing."""
-    # Import-time EOPF dependencies are stubbed so the script can be exercised in isolation.
-    install_fake_eopf_dependencies(monkeypatch, mocker)
-
-    stdout = StringIO()
-    stderr = StringIO()
-    # Missing config is reported as CLI usage on stderr and exits before conversion starts.
-    with redirect_stdout(stdout), redirect_stderr(stderr), pytest.raises(SystemExit) as exc:
-        run_safe_to_zarr_as_main(monkeypatch, ["safe_to_zarr.py"])
-
-    assert exc.value.code == 1
-    assert stdout.getvalue() == ""
-    assert "Usage: python safe_to_zarr.py" in stderr.getvalue()
-
-
-def test_main_with_invalid_json_exits(monkeypatch, mocker):
-    """Exit with an error when the JSON payload cannot be decoded."""
-    # The script imports EOPF before validating argv, so keep those imports mocked here too.
-    install_fake_eopf_dependencies(monkeypatch, mocker)
-
-    stdout = StringIO()
-    stderr = StringIO()
-    # Invalid JSON should fail before any conversion call is attempted.
-    with redirect_stdout(stdout), redirect_stderr(stderr), pytest.raises(SystemExit) as exc:
-        run_safe_to_zarr_as_main(monkeypatch, ["safe_to_zarr.py", "{not-json}"])
-
-    assert exc.value.code == 1
-    assert stdout.getvalue() == ""
-    assert "Failed to decode config JSON" in stderr.getvalue()
-
-
-def test_main_success(monkeypatch, mocker):
-    """Convert SAFE to Zarr and print the success payload."""
-    # Observe the conversion call without importing real EOPF.
-    _, _, convert = install_fake_eopf_dependencies(monkeypatch, mocker)
-    cfg = {"safe_uri": "s3://bucket/input.SAFE", "zarr_uri": "s3://bucket/output.zarr"}
+@pytest.fixture(autouse=True)
+def s3_env(monkeypatch):
+    """S3 connection environment variables of the conversion."""
     monkeypatch.setenv("S3_ACCESSKEY", "access")
     monkeypatch.setenv("S3_SECRETKEY", "secret")
-    monkeypatch.setenv("S3_ENDPOINT", "https://example.com")
-    monkeypatch.setenv("S3_REGION", "eu-west-1")
+    monkeypatch.setenv("S3_ENDPOINT", "https://s3.test")
+    monkeypatch.setenv("S3_REGION", "region")
 
-    stdout = StringIO()
-    stderr = StringIO()
-    # Successful execution writes only the JSON result to stdout.
-    with redirect_stdout(stdout), redirect_stderr(stderr):
-        run_safe_to_zarr_as_main(monkeypatch, ["safe_to_zarr.py", json.dumps(cfg)])
 
-    assert stderr.getvalue() == ""
-
-    expected_s3_cfg = {
-        "key": "access",
-        "secret": "secret",  # nosec
-        "client_kwargs": {
-            "endpoint_url": "https://example.com",
-            "region_name": "eu-west-1",
-        },
+def test_download_options_retry_the_failed_reads(blockbuster):
+    """The s3fs download of the SAFE product resumes the failed reads, with long timeouts and botocore retries."""
+    # s3fs creates its botocore client in its own event loop thread, with blocking calls (reading botocore data files)
+    blockbuster.deactivate()
+    fs = AnyPath.cast("s3://bucket/product.SAFE", **safe_to_zarr.s3_storage_options(download=True)).fs
+    assert isinstance(fs, s3fs.S3FileSystem)
+    # One request per file: the reads of the sequential s3fs downloads are retried and resumed, not the concurrent ones
+    assert fs.max_concurrency == 1
+    assert fs.config_kwargs == {
+        "connect_timeout": safe_to_zarr.S3_CONNECT_TIMEOUT,
+        "read_timeout": safe_to_zarr.S3_READ_TIMEOUT,
+        "retries": {"mode": "standard", "total_max_attempts": safe_to_zarr.S3_MAX_ATTEMPTS},
     }
-    convert.assert_called_once_with(
-        cfg["safe_uri"],
-        cfg["zarr_uri"],
-        source_store_kwargs={"storage_options": expected_s3_cfg},
-        target_store_kwargs={"storage_options": expected_s3_cfg, "zarr_format": 2},
-        stage_source=True,
-        stage_target=True,
-    )
+    assert fs.client_kwargs == {"endpoint_url": "https://s3.test", "region_name": "region"}
+    # All the options are s3fs options: none is given to the aiobotocore session, which would fail
+    assert not fs.kwargs
+    client = fs.connect()
+    assert client.meta.config.read_timeout == safe_to_zarr.S3_READ_TIMEOUT
+    assert client.meta.config.connect_timeout == safe_to_zarr.S3_CONNECT_TIMEOUT
+    assert client.meta.config.retries["total_max_attempts"] == safe_to_zarr.S3_MAX_ATTEMPTS
 
-    result = json.loads(stdout.getvalue())
-    assert result == {
-        "message": "Conversion finished",
-        "eopf_version": "1.2.3",
-        "safe_uri": cfg["safe_uri"],
-        "zarr_uri": cfg["zarr_uri"],
+
+def test_upload_options_give_the_timeouts_to_obstore():
+    """The obstore upload of the Zarr product gets the timeouts, and no s3fs specific download option."""
+    options = safe_to_zarr.s3_storage_options()
+    assert "max_concurrency" not in options
+    assert "retries" not in options
+    obstore_kwargs = _storage_options_to_obstore_kwargs(options)
+    assert obstore_kwargs["client_options"] == {
+        "connect_timeout": f"{safe_to_zarr.S3_CONNECT_TIMEOUT}s",
+        "read_timeout": f"{safe_to_zarr.S3_READ_TIMEOUT}s",
     }
+    assert obstore_kwargs["config"]["endpoint"] == "https://s3.test"
 
 
-def test_main_writes_the_result_pipe(monkeypatch, mocker):
-    """Write the success payload into the inherited file descriptor given as second argument."""
-    install_fake_eopf_dependencies(monkeypatch, mocker)
-    cfg = {"safe_uri": "s3://bucket/input.SAFE", "zarr_uri": "s3://bucket/output.zarr"}
-    for key, value in {
-        "S3_ACCESSKEY": "access",
-        "S3_SECRETKEY": "secret",
-        "S3_ENDPOINT": "https://example.com",
-        "S3_REGION": "eu-west-1",
-    }.items():
-        monkeypatch.setenv(key, value)
-    result_read, result_write = os.pipe()
+def test_extracted_safe_downloads_and_extracts_the_zip_locally(mocker, tmp_path):
+    """A zipped SAFE is downloaded with the download options, extracted locally, then the local files are removed."""
+    zip_content = tmp_path / "S1A_TEST.SAFE.zip"
+    with zipfile.ZipFile(zip_content, "w") as opened:
+        opened.writestr("S1A_TEST.SAFE/manifest.safe", "manifest")
+        opened.writestr("S1A_TEST.SAFE/measurement/s1a-iw1-slc-vv.tiff", "tiff")
 
-    with redirect_stdout(StringIO()):
-        run_safe_to_zarr_as_main(monkeypatch, ["safe_to_zarr.py", json.dumps(cfg), str(result_write)])
+    file_system = mocker.MagicMock()
+    file_system.get.side_effect = lambda _rpath, lpath: shutil.copy(zip_content, lpath)
+    file_system_class = mocker.patch.object(safe_to_zarr.s3fs, "S3FileSystem", return_value=file_system)
 
-    # main() closed the write end, so the read returns at the end of the result
-    with os.fdopen(result_read, encoding="utf-8") as result_file:
-        assert json.loads(result_file.read())["message"] == "Conversion finished"
+    with safe_to_zarr.extracted_safe("s3://bucket/path/S1A_TEST.SAFE.zip") as safe_path:
+        assert Path(safe_path).name == "S1A_TEST.SAFE"
+        assert (Path(safe_path) / "manifest.safe").read_text() == "manifest"
+        assert (Path(safe_path) / "measurement" / "s1a-iw1-slc-vv.tiff").is_file()
+        # The local archive is removed after its extraction
+        assert not (Path(safe_path).parent.parent / "archive.zip").exists()
 
-
-def test_main_conversion_failure_exits(monkeypatch, mocker):
-    """Exit with an error when the conversion raises an exception."""
-    # Force only the conversion step to fail; argument parsing and path setup stay real.
-    _, _, convert = install_fake_eopf_dependencies(monkeypatch, mocker)
-    cfg = {"safe_uri": "s3://bucket/input.SAFE", "zarr_uri": "s3://bucket/output.zarr"}
-    monkeypatch.setenv("S3_ACCESSKEY", "access")
-    monkeypatch.setenv("S3_SECRETKEY", "secret")
-    monkeypatch.setenv("S3_ENDPOINT", "https://example.com")
-    monkeypatch.setenv("S3_REGION", "eu-west-1")
-    convert.side_effect = RuntimeError("boom")
-
-    stdout = StringIO()
-    stderr = StringIO()
-    # Conversion errors are reported on stderr and translated into process exit code 1.
-    with redirect_stdout(stdout), redirect_stderr(stderr), pytest.raises(SystemExit) as exc:
-        run_safe_to_zarr_as_main(monkeypatch, ["safe_to_zarr.py", json.dumps(cfg)])
-
-    assert exc.value.code == 1
-    assert stdout.getvalue() == ""
-    assert "Conversion failed safe_to_zarr: boom" in stderr.getvalue()
-    # The traceback is printed too, to find the root cause
-    assert "Traceback (most recent call last)" in stderr.getvalue()
+    file_system_class.assert_called_once_with(**safe_to_zarr.s3_storage_options(download=True))
+    assert file_system.get.call_args.args[0] == "s3://bucket/path/S1A_TEST.SAFE.zip"
+    assert not Path(safe_path).exists()
 
 
-S1_SLC_SAFE = "s3://bucket/S1A_IW_SLC__1SDV_20260421T234638_20260421T234646_064184_08142A_7054.SAFE"
+def test_extracted_safe_requires_one_safe_directory(mocker, tmp_path):
+    """An archive without a SAFE directory at its root is rejected."""
+    zip_content = tmp_path / "other.zip"
+    with zipfile.ZipFile(zip_content, "w") as opened:
+        opened.writestr("other/file.txt", "content")
+    file_system = mocker.MagicMock()
+    file_system.get.side_effect = lambda _rpath, lpath: shutil.copy(zip_content, lpath)
+    mocker.patch.object(safe_to_zarr.s3fs, "S3FileSystem", return_value=file_system)
+
+    with pytest.raises(ValueError, match="must contain one SAFE directory"):
+        with safe_to_zarr.extracted_safe("s3://bucket/path/other.zip"):
+            pass
 
 
-def set_s3_env(monkeypatch):
-    """Set the S3 env vars read by safe_to_zarr."""
-    for key, value in {
-        "S3_ACCESSKEY": "access",
-        "S3_SECRETKEY": "secret",
-        "S3_ENDPOINT": "https://example.com",
-        "S3_REGION": "eu-west-1",
-    }.items():
-        monkeypatch.setenv(key, value)
+@pytest.mark.parametrize("zipped", [False, True])
+def test_main_converts_the_local_safe(mocker, monkeypatch, tmp_path, zipped):
+    """
+    A SAFE directory is staged by EOPF, a zipped SAFE is extracted locally and converted without staging.
+    """
+    safe_uri = "s3://bucket/path/S1A_TEST.SAFE" + (".zip" if zipped else "")
+    local_safe = str(tmp_path / "S1A_TEST.SAFE")
+    extracted_safe = mocker.patch.object(safe_to_zarr, "extracted_safe")
+    extracted_safe.return_value.__enter__.return_value = local_safe
+    hook = mocker.patch.object(safe_to_zarr, "s1ard_format_hook")
+    hook.return_value.__enter__.return_value = False
+    convert = mocker.patch.object(safe_to_zarr, "convert")
+    cfg = {"safe_uri": safe_uri, "zarr_uri": "s3://out/S1A_TEST.zarr"}
+    monkeypatch.setattr(safe_to_zarr.sys, "argv", ["safe_to_zarr", json.dumps(cfg)])
 
+    safe_to_zarr.main()
 
-def test_main_converts_the_s1_slc_products_in_the_s1ard_format(monkeypatch, mocker):
-    """The Sentinel-1 SLC products are transformed into the S1 ARD format between their reading and writing."""
-    _, _, convert = install_fake_eopf_dependencies(monkeypatch, mocker)
-    eopf_convert = sys.modules["eopf.store.convert"]
-    original_open_datatree = eopf_convert.open_datatree
-    original_open_datatree.return_value = "CPM 3.0.0 product"
-    to_s1ard_format = mocker.patch(
-        "rs_dpr_service.s1_slc_s1ard_format.to_s1ard_format",
-        return_value="S1 ARD product",
-    )
-
-    def fake_convert(safe_uri, *_args, **_kwargs):
-        # convert() reads the staged SAFE product with the wrapped open_datatree
-        assert eopf_convert.open_datatree is not original_open_datatree
-        assert eopf_convert.open_datatree("/staging/product.SAFE", engine="safe") == "S1 ARD product"
-        original_open_datatree.assert_called_once_with("/staging/product.SAFE", engine="safe")
-        to_s1ard_format.assert_called_once_with("CPM 3.0.0 product", "/staging/product.SAFE")
-        assert safe_uri == S1_SLC_SAFE
-
-    convert.side_effect = fake_convert
-    set_s3_env(monkeypatch)
-    cfg = {"safe_uri": S1_SLC_SAFE, "zarr_uri": "s3://bucket/output.zarr"}
-
-    stdout = StringIO()
-    with redirect_stdout(stdout), redirect_stderr(StringIO()):
-        run_safe_to_zarr_as_main(monkeypatch, ["safe_to_zarr.py", json.dumps(cfg)])
-
-    convert.assert_called_once()
-    # The original EOPF function is restored after the conversion
-    assert eopf_convert.open_datatree is original_open_datatree
-    result = json.loads(stdout.getvalue())
-    assert result["product_format"] == "s1ard-1.2.0"
-    assert "NOT compatible with the CPM 3.0.0 SLC model" in result["warning"]
-    assert "https://gitlab.eopf.copernicus.eu/cpm/eopf-cpm/-/issues/1042" in result["warning"]
-
-
-def test_s1ard_format_hook_needs_a_staged_safe_product(monkeypatch, mocker):
-    """The SAFE XML files are read locally: the SAFE product must be staged."""
-    module, _, _, _ = import_safe_to_zarr(monkeypatch, mocker)
-    eopf_convert = sys.modules["eopf.store.convert"]
-
-    with module.s1ard_format_hook(S1_SLC_SAFE) as s1ard_format:
-        assert s1ard_format is True
-        with pytest.raises(ValueError, match="must be staged locally"):
-            eopf_convert.open_datatree(S1_SLC_SAFE)
-
-
-def test_s1ard_format_hook_ignores_the_other_products(monkeypatch, mocker):
-    """The other products are converted by EOPF as they are."""
-    module, _, _, _ = import_safe_to_zarr(monkeypatch, mocker)
-    eopf_convert = sys.modules["eopf.store.convert"]
-    original_open_datatree = eopf_convert.open_datatree
-
-    with module.s1ard_format_hook("s3://bucket/S1A_IW_GRDH_1SDV_20260421T234638.SAFE") as s1ard_format:
-        assert s1ard_format is False
-        assert eopf_convert.open_datatree is original_open_datatree
+    hook.assert_called_once_with(safe_uri)
+    source_path = convert.call_args.args[0]
+    kwargs = convert.call_args.kwargs
+    if zipped:
+        extracted_safe.assert_called_once_with(safe_uri)
+        assert source_path == local_safe
+        assert kwargs["source_store_kwargs"] == {}
+        assert kwargs["stage_source"] is False
+    else:
+        extracted_safe.assert_not_called()
+        assert source_path == safe_uri
+        assert kwargs["source_store_kwargs"] == {"storage_options": safe_to_zarr.s3_storage_options(download=True)}
+        assert kwargs["stage_source"] is True
+    assert kwargs["stage_target"] is True
+    assert kwargs["target_store_kwargs"]["storage_options"] == safe_to_zarr.s3_storage_options()

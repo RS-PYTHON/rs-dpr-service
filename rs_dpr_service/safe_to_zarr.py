@@ -29,11 +29,84 @@ import importlib
 import json
 import os
 import sys
+import tempfile
 import traceback
+import zipfile
 from collections.abc import Iterator
+from pathlib import Path
 
 import eopf  # type: ignore
+import s3fs
 from eopf.store.convert import convert  # type: ignore
+
+#: Number of attempts of each S3 request (botocore retries, for the s3fs download of the SAFE product)
+S3_MAX_ATTEMPTS = 10
+#: Timeouts of the S3 connections, in seconds. The read timeout applies to each read of a response: a slow but alive
+#: object storage is waited for, a stalled connection is detected and retried.
+S3_CONNECT_TIMEOUT = 60
+S3_READ_TIMEOUT = 300
+
+
+def s3_storage_options(download: bool = False) -> dict:
+    """
+    Return the S3 storage options of the EOPF conversion, from the environment variables.
+
+    The timeouts and retries make the conversion work with a slow or degraded object storage:
+    - the s3fs download of the SAFE product (stage_source) uses the botocore client options (config_kwargs);
+    - the obstore upload of the Zarr product (stage_target) gets the timeouts translated by EOPF from config_kwargs,
+      and retries with the obstore default retry configuration.
+
+    Args:
+        download: True for the options of the download of the SAFE product with s3fs.
+    """
+    options: dict = {
+        "key": os.environ["S3_ACCESSKEY"],
+        "secret": os.environ["S3_SECRETKEY"],
+        "client_kwargs": {
+            "endpoint_url": os.environ["S3_ENDPOINT"],
+            "region_name": os.environ["S3_REGION"],
+        },
+        "config_kwargs": {
+            "connect_timeout": S3_CONNECT_TIMEOUT,
+            "read_timeout": S3_READ_TIMEOUT,
+            "retries": {"mode": "standard", "total_max_attempts": S3_MAX_ATTEMPTS},
+        },
+    }
+    if download:
+        # By default, s3fs downloads the large files (e.g. the Sentinel-1 measurement TIFF files) with up to 10
+        # concurrent range requests per file, whose reads are never retried: a single read timeout on a slow object
+        # storage fails the whole download, and the conversion. With one request per file, s3fs retries the failed
+        # reads (5 times, s3fs.S3FileSystem.retries) and resumes the download where it stopped. The files of the
+        # product are still downloaded in parallel.
+        options["max_concurrency"] = 1
+    return options
+
+
+@contextlib.contextmanager
+def extracted_safe(zip_uri: str) -> Iterator[str]:
+    """
+    Download a zipped SAFE product from S3 and extract it in a local temporary directory, removed on exit.
+
+    The archive is downloaded with one streamed request, whose failed reads are retried and resumed, and removed
+    after its extraction. The archive on S3 is not modified.
+
+    Yields:
+        The local path of the SAFE directory of the archive.
+    """
+    with tempfile.TemporaryDirectory(prefix="safe_to_zarr_") as tmp:
+        archive = Path(tmp) / "archive.zip"
+        extract_dir = Path(tmp) / "extracted"
+        print(f"Download {zip_uri!r} to {str(archive)!r}", flush=True)
+        s3fs.S3FileSystem(**s3_storage_options(download=True)).get(zip_uri, str(archive))
+        print(f"Extract {str(archive)!r}", flush=True)
+        with zipfile.ZipFile(archive) as opened:
+            # zipfile sanitizes the member paths: the files are extracted under extract_dir only
+            opened.extractall(extract_dir)
+        archive.unlink()
+        safe_dirs = [path for path in extract_dir.iterdir() if path.is_dir() and path.suffix.upper() == ".SAFE"]
+        if len(safe_dirs) != 1:
+            raise ValueError(f"The archive {zip_uri!r} must contain one SAFE directory, not {safe_dirs}")
+        yield str(safe_dirs[0])
 
 
 @contextlib.contextmanager
@@ -91,26 +164,32 @@ def main():
     # Converting a legacy product stored in a s3 bucket (safe format) into new Zarr format
     safe_uri = cfg["safe_uri"]
     zarr_uri = cfg["zarr_uri"]
-    s3_cfg = {
-        "key": os.environ["S3_ACCESSKEY"],
-        "secret": os.environ["S3_SECRETKEY"],
-        "client_kwargs": {
-            "endpoint_url": os.environ["S3_ENDPOINT"],
-            "region_name": os.environ["S3_REGION"],
-        },
-    }
     # EOPF uploads to S3 with obstore, which only allows https endpoints by default
     if os.environ["S3_ENDPOINT"].startswith("http://"):
         os.environ["AWS_ALLOW_HTTP"] = "true"
     try:
-        # stage_source/stage_target: download the SAFE and write the Zarr locally, then upload it to S3.
-        with s1ard_format_hook(safe_uri) as s1ard_format:
+        with contextlib.ExitStack() as stack:
+            if safe_uri.lower().endswith(".zip"):
+                # Zipped SAFE: downloaded and extracted locally here, converted from the local SAFE directory
+                source_path = stack.enter_context(extracted_safe(safe_uri))
+                source_store_kwargs: dict = {}
+                stage_source = False
+            else:
+                # SAFE directory: stage_source downloads it locally
+                source_path = safe_uri
+                source_store_kwargs = {"storage_options": s3_storage_options(download=True)}
+                stage_source = True
+            s1ard_format = stack.enter_context(s1ard_format_hook(safe_uri))
+            # stage_target: write the Zarr locally, then upload it to S3.
             convert(
-                safe_uri,
+                source_path,
                 zarr_uri,
-                source_store_kwargs={"storage_options": s3_cfg},
-                target_store_kwargs={"storage_options": s3_cfg, "zarr_format": cfg.get("zarr_format", 2)},
-                stage_source=True,
+                source_store_kwargs=source_store_kwargs,
+                target_store_kwargs={
+                    "storage_options": s3_storage_options(),
+                    "zarr_format": cfg.get("zarr_format", 2),
+                },
+                stage_source=stage_source,
                 stage_target=True,
             )
 
