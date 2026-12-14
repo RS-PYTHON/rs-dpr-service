@@ -118,8 +118,9 @@ The per-run monitor is an in-process background task; restarting rs-dpr-service 
 an existing Kubernetes Job. The shared template does not set a default start timeout or execution deadline, and
 namespace quotas and node placement are deployment responsibilities. Cancellation uses background Job deletion;
 the endpoint currently logs Kubernetes deletion errors but still deletes the OGC job record, and a cancellation
-before Job creation can race with submission. Pod log streaming does not currently reconnect after an interrupted
-Kubernetes stream. Job submission is not an idempotent retry protocol: on a create or owner-patch error the service
+before Job creation can race with submission. When the Kubernetes pod log stream is interrupted (for example by an
+API server or proxy idle timeout during a long silent processing step), the service reconnects with a backoff and
+resumes after the last relayed line, until the Job ends or its pod is deleted. Job submission is not an idempotent retry protocol: on a create or owner-patch error the service
 attempts to delete the Job and Secret, including after an ambiguous API timeout. Plan operations and retries with
 these limitations in mind.
 
