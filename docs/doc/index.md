@@ -133,6 +133,11 @@ The `conv_safe_zarr` process converts a legacy SAFE product to Zarr with the EOP
 ([safe_to_zarr.py](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/rs_dpr_service/safe_to_zarr.py)): the
 SAFE product is downloaded to the worker, converted locally, then the Zarr product is uploaded to the bucket.
 
+The input `input_safe_path` is a SAFE directory (`….SAFE`) or a zipped SAFE product (`….SAFE.zip`). A zipped SAFE
+product is downloaded and extracted on the local disk of the worker: the archive on S3 is not modified. The S3 reads
+are retried with long timeouts, and the download of each file is resumed where it stopped after a failed read, so
+that the conversion also works with a slow or degraded object storage.
+
 ### Sentinel-1 SLC products: S1 ARD format
 
 !!! warning "Not compatible with CPM 3.0.0"
