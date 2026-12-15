@@ -10,9 +10,12 @@ They are not part of RS-Python: RS-Python embeds them into Docker images and run
 [Dask](https://www.dask.org/) clusters.
 
 **rs-dpr-service** is the web service that runs the DPR processors. It is not part of the
-[rs-server](https://github.com/RS-PYTHON/rs-server) repository because it must use the same Python and Dask
-versions as the processors, which are different from those of rs-server: isolating the processing in a dedicated
-service avoids library conflicts and Python version incompatibilities.
+[rs-server](https://github.com/RS-PYTHON/rs-server) repository. The service orchestrates dedicated Kubernetes Jobs;
+the processor environment lives in the selected Dask image, not in the API Pod. Dynamic tasktable retrieval still
+uses a service-side Dask client and therefore requires compatible Python/Dask versions with its target workers.
+
+See [DPR execution: Kubernetes Jobs and Dask](https://github.com/RS-PYTHON/rs-documentation/blob/develop/docs/developers/dask-processing.md)
+for the system architecture, execution diagrams and remaining limitations.
 
 | | |
 |---|---|
@@ -65,7 +68,7 @@ Two kinds of Docker images are involved:
 ### Execution in a Kubernetes Job
 
 rs-dpr-service creates one Kubernetes Job per EOPF execution, that runs the
-[standalone driver](#experimental-standalone-driver) and connects to the Dask cluster of the processor as a client.
+[standalone driver](#standalone-driver) and connects to the Dask cluster of the processor as a client.
 SAFE to Zarr conversions use the same launcher and template, but run locally in a CPM Job, without submitting
 tasks to the Gateway cluster (see [SAFE to Zarr conversion](#safe-to-zarr-conversion)).
 
@@ -120,7 +123,9 @@ namespace quotas and node placement are deployment responsibilities. Cancellatio
 the endpoint currently logs Kubernetes deletion errors but still deletes the OGC job record, and a cancellation
 before Job creation can race with submission. When the Kubernetes pod log stream is interrupted (for example by an
 API server or proxy idle timeout during a long silent processing step), the service reconnects with a backoff and
-resumes after the last relayed line, until the Job ends or its pod is deleted. Job submission is not an idempotent retry protocol: on a create or owner-patch error the service
+uses timestamp-based, best-effort resumption. Log rotation and timestamp-boundary cases can lose output;
+a normal stream end or HTTP 400/404 stops the relay. Job submission is not an idempotent retry protocol:
+on a create or owner-patch error the service
 attempts to delete the Job and Secret, including after an ambiguous API timeout. Plan operations and retries with
 these limitations in mind.
 
@@ -129,37 +134,27 @@ requires compatible Python/Dask versions and forwards service environment settin
 worker storage checks also submit the payload and storage options as Dask task arguments. Job Secrets avoid
 serializing the JupyterHub token in the processor driver task, but do not remove all Dask-side credential exposure.
 
-#### Manual test on an existing installation
+#### Inspect an execution
 
-The manual RBAC manifest in `rs_dpr_service/dask/test_service_account.yaml` targets the
-`rs-dpr-service-py-3-13-18-dask-2026-7-1` Deployment in namespace `processing`.
-It creates the ServiceAccount, Role and RoleBinding, but does not modify the Deployment.
-With a service image containing the Job launcher already deployed, run from the repository root:
+Use the OGC job identifier returned by the API to find its Kubernetes Job. Replace `<job-id>` below and adjust
+the namespace if configured differently:
 
 ```shell
-kubectl apply -f rs_dpr_service/dask/test_service_account.yaml
-kubectl patch deployment rs-dpr-service-py-3-13-18-dask-2026-7-1 -n processing --type=strategic -p '{
-  "spec": {"template": {"spec": {
-    "serviceAccountName": "rs-dpr-service-py-3-13-18-dask-2026-7-1",
-    "automountServiceAccountToken": true,
-    "containers": [{
-      "name": "rs-dpr-service-py-3-13-18-dask-2026-7-1",
-      "env": [
-        {"name": "DPR_PROCESSING_JOB_NAMESPACE", "value": "processing"},
-        {"name": "DPR_PROCESSING_JOB_S3_SECRET", "value": "rs-dpr-service-py-3-13-18-dask-2026-7-1-obs"}
-      ]
-    }]
-  }}}
-}'
-kubectl rollout status deployment/rs-dpr-service-py-3-13-18-dask-2026-7-1 -n processing --timeout=180s
+kubectl get job -n processing dpr-<job-id>
+kubectl get pods -n processing -l batch.kubernetes.io/job-name=dpr-<job-id>
+kubectl describe job -n processing dpr-<job-id>
+kubectl logs -n processing -f job/dpr-<job-id> -c eopf-runner
 ```
 
-The explicit Pod-level `automountServiceAccountToken: true` overrides the ServiceAccount default (`false`).
-These manual Deployment changes may be overwritten by Helm/GitOps; use the chart configuration for a lasting setup.
+For a Pending Pod, inspect `kubectl describe pod` for scheduling and image-pull events. For a failed Pod, inspect
+the runner container's termination reason as well as its logs: an OOM kill can prevent final log/report upload,
+and monitoring samples can miss a short memory peak. Driver and worker memory budgets are independent.
 
-### Experimental standalone driver
+<a id="experimental-standalone-driver"></a>
 
-The experimental `rs_dpr_service.runner.eopf_runner` module prepares the payload and starts EOPF outside a Dask
+### Standalone driver
+
+The `rs_dpr_service.runner.eopf_runner` module prepares the payload and starts EOPF outside a Dask
 worker. The rs-workflow-env Dask base image build includes it in both `k8s` and `local` images; these base images
 and their derived processor images must be rebuilt before use. rs-dpr-service runs it in Kubernetes Jobs (see
 [Execution in a Kubernetes Job](#execution-in-a-kubernetes-job)). Its entry point is:
@@ -184,23 +179,11 @@ reports masked credentials as an error instead of assuming all products use the 
 It forwards SIGTERM to EOPF, forwards EOPF output to the Pod logs, and reports a nonzero exit on failure or
 cancellation. For a local configuration directory, the runner modifies the payload in place.
 
-The manual prototype in `rs_dpr_service/dask/test_job.yaml` invokes this module directly. It uses the Pod UID
-as `JOB_ID` and includes it in the S3 report destination to keep execution reports separate. Before deploying,
-check the processor image tag, existing Dask cluster instance, configuration location and Kubernetes secret.
-The secret must supply `S3_ACCESSKEY`, `S3_SECRETKEY` and `JUPYTERHUB_API_TOKEN`.
-Unlike the old inline prototype, this Job does not replace masked product credentials: the payload stored in S3
-must be the original, unmasked payload. Never commit that credential-bearing payload.
-
-```shell
-kubectl create -f rs_dpr_service/dask/test_job.yaml
-kubectl logs -n processing -f job/test-job
-kubectl wait -n processing --for=condition=complete job/test-job --timeout=30m
-```
-
-The runner downloads the configuration, prepares credentials and the Dask context, launches EOPF and uploads
-reports. The Job's success/failure reflects the runner exit status; it does not create an OGC job record.
-For a subsequent execution, delete the previous Job only after it has finished, then create it again.
-Check `kubectl describe job -n processing test-job` and Pod logs if the completion wait times out.
+Normal API execution supplies this environment through the launcher. Invoking the module in a manually created
+Job is also possible, but does not create an OGC job record or start service-side monitoring.
+Use unique configuration/report destinations for each run. A SIGKILL can prevent report upload; reusing an S3
+destination can leave an older report that does not describe the current execution. Never commit
+credential-bearing payloads.
 
 The base image build copies the runner plus `dask/__init__.py`, `dask/storage_access_check.py`,
 `utils/runtime.py`, `utils/settings.py`, `utils/logging.py`,
@@ -373,13 +356,17 @@ The existing `s1_l0_full` pipeline remains available.
 ## Deployment
 
 A Dask client must use the same Python and Dask versions as the Dask cluster it connects to. As the processors don't
-all use the same versions, rs-dpr-service is built and deployed once per Python and Dask version
+all use the same versions, rs-dpr-service is still built and deployed once per Python and Dask version
 (`rs-dpr-service-py-<python>-dask-<dask>` applications of
 [rs-server-deployment](https://github.com/RS-PYTHON/rs-server-deployment/blob/develop/README.md)). Each instance serves
 the `/dpr/processes/<processor>` routes of the processors that use its versions, and the Envoy Gateway routes the
 requests to the right instance. The list of the Python and Dask versions used is given in the
 [dask-cluster-versions.yml](https://github.com/RS-PYTHON/rs-workflow-env/blob/develop/docker/scripts/dask-cluster-versions.yml)
 file of rs-workflow-env.
+
+The remaining constraint is dynamic tasktable retrieval, not driver execution: the driver runs with the selected
+cluster image in its own Job. Removing the tasktable client coupling is separate work; do not consolidate
+version-specific deployments and routes solely because processing now uses Kubernetes Jobs.
 
 ## Experimental configurations
 

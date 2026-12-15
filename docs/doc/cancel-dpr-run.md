@@ -1,7 +1,10 @@
 # Cancel a DPR run
 
 A DPR processor run can last several hours. To stop it, cancel the processor job in rs-dpr-service: this stops the
-processor on the Dask cluster and makes the Prefect flow run fail.
+runner's Kubernetes Job and makes the monitoring Prefect task fail. The runner forwards SIGTERM to its
+processor or conversion subprocess. This does not delete the user's Dask Gateway cluster or roll back products
+already written. Kubernetes deletion is asynchronous; an OGC record disappearing is not proof that its Pod has
+already stopped. See the [execution and cancellation limitations](index.md#execution-in-a-kubernetes-job).
 
 After triggering a run of the processor, go to the Prefect flow run page: the logs show the command to cancel the
 DPR job:
