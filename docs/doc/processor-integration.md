@@ -55,6 +55,15 @@ used by RS-Python are in the [config](https://github.com/RS-PYTHON/rs-dpr-servic
 rs-dpr-service, they must be valid against its [task table schema](https://github.com/RS-PYTHON/rs-dpr-service/blob/develop/schemas/TaskTable.schema.json),
 which is checked by the CI; see [Task tables and payload file](https://github.com/RS-PYTHON/rs-client-libraries/blob/develop/docs/doc/flows/tasktable-payload.md)).
 
+The S3 OLCI L1 task table is loaded directly from
+`config/TaskTable_S3_L1OLCI_generated_by_rs_python_v1.json` by `S3L1OLCIProcessor`; rs-dpr-service contains no
+generator for this file. It exposes separate `ol1_eo`, `ol1_rac` and `ol1_spc` pipelines. The RAC and SPC pipelines
+use `S3OLCIL0_1` and `S3NAVL0_1`, as declared by their current processor contracts, and their respective calibration
+ADFs and outputs (`S03OLCRAC` and `S03OLCSPC`). SPC also accepts optional `S3OLCIL0_2` for the second orbit-pair
+input. Note that the processor ICD describes two L0 products as the SPC minimum, but its detailed input table marks
+`S3OLCIL0_2` optional and the processor's mandatory-input list omits it. The task table follows that detailed
+interface; the source contract should be reconciled before relying on a one-product SPC run.
+
 ### Step 4: check the auxiliary files
 
 Identify all the auxiliary files (ADFs) needed by the processor, and collect for each of them:

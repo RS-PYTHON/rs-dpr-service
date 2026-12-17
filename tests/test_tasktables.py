@@ -253,6 +253,59 @@ def test_unit_input_used_externally_requires_io_description():
     assert check_unit_products(tasktable) == ["Unit 'Consumer' input_products 'products' is not described in io.input"]
 
 
+def test_s3_l1_olci_calibration_pipelines_match_processor_contracts():
+    """Expose the current RAC/SPC processor inputs, ADFs and generated products."""
+    tasktable_path = CONFIG_DIR / "TaskTable_S3_L1OLCI_generated_by_rs_python_v1.json"
+    tasktable = json.loads(tasktable_path.read_text(encoding="utf-8"))
+    units = {unit["name"]: unit for unit in tasktable["units"]}
+    pipelines = {pipeline["name"]: pipeline for pipeline in tasktable["pipelines"]}
+    adf_io = {adf["name"]: adf for adf in tasktable["io"]["adfs"]}
+
+    expected = {
+        "ol1_rac": (
+            "OL1Processor_RAC",
+            "s3olci.s3_ol1.ol1_processor_RAC",
+            {"S3OLCIL0_1", "S3NAVL0_1"},
+            {"S3OLCIL0_1", "S3NAVL0_1"},
+            {"OLCAL", "OLINS", "OLPRG", "OLRAC", "FRO", "OSF"},
+            "S03OLCRAC",
+        ),
+        "ol1_spc": (
+            "OL1Processor_SPC",
+            "s3olci.s3_ol1.ol1_processor_SPC",
+            {"S3OLCIL0_1", "S3NAVL0_1"},
+            {"S3OLCIL0_1", "S3OLCIL0_2", "S3NAVL0_1"},
+            {"OLCAL", "OLINS", "OLPRG", "OLSPC", "FRO", "OSF"},
+            "S03OLCSPC",
+        ),
+    }
+
+    for pipeline_name, (unit_name, module, mandatory_inputs, all_inputs, adfs, output) in expected.items():
+        unit = units[unit_name]
+        step = pipelines[pipeline_name]["steps"][0]
+
+        assert unit["module"] == module
+        assert {product["name"] for product in unit["input_products"] if product["mandatory"]} == mandatory_inputs
+        assert {product["name"] for product in unit["input_products"]} == all_inputs
+        assert {adf["name"] for adf in unit["input_adfs"] if adf["mandatory"]} == adfs
+        assert {product["name"] for product in unit["output_products"] if product["mandatory"]} == {output}
+        assert step["unit_name"] == unit_name
+        assert set(step["input_products"]) == all_inputs
+        assert step["output_products"] == {output: "pipeline_output"}
+
+    for adf_name in ("OLRAC", "OLSPC"):
+        query = adf_io[adf_name]["alternatives"][0]["query"]
+        assert query["name"] == "LatestValIntersect"
+        assert query["parameters"] == {
+            "product_type": f"ADF_{adf_name}",
+            "satellite": "{external_variable.satellite}",
+            "start_datetime": "{external_variable.start_datetime}",
+            "end_datetime": "{external_variable.end_datetime}",
+            "dTa": 0,
+            "dTb": 0,
+        }
+
+
 CHECKS: list[Callable[[dict], list[str]]] = [
     check_unique_names,
     check_query_definitions,

@@ -107,7 +107,7 @@ async def test_eopf_processors_get_tasktable_loads_the_expected_tasktable_file(
     [
         (S1L0Processor, 21),
         (S3L0Processor, 25),
-        (S3L1OLCIProcessor, 2),
+        (S3L1OLCIProcessor, 4),
         (S3L2OLCIProcessor, 1),
     ],
 )
