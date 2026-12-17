@@ -45,3 +45,12 @@ template:
               limits:
                 cpu: "1"
                 memory: "16Gi"
+
+# Optional overrides, keyed by GenericProcessor.get_processor_name(). Only the specified
+# requests/limits replace template values; other resources remain unchanged.
+resources:
+  s1l0:
+    requests:
+      memory: "32Gi"
+    limits:
+      memory: "32Gi"

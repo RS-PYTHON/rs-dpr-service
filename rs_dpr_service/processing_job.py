@@ -209,6 +209,28 @@ def load_job_config(path: Path) -> dict:
     return job_config
 
 
+def apply_resource_overrides(container: dict, job_config: dict, processor_name: str):
+    """Merge per-processor requests and limits into the runner's template resources."""
+    overrides = job_config.get("resources", {})
+    if not isinstance(overrides, dict):
+        raise ProcessingJobError("Processing Job 'resources' must be a mapping by processor name")
+    for processor, resources in overrides.items():
+        if not isinstance(resources, dict) or not resources or set(resources) - {"requests", "limits"}:
+            raise ProcessingJobError(f"Invalid resource override for processor {processor!r}: expected requests/limits")
+        for kind, values in resources.items():
+            if not isinstance(values, dict) or not values:
+                raise ProcessingJobError(f"Resource override {processor!r}.{kind} must be a non-empty mapping")
+            for resource, value in values.items():
+                invalid_name = not isinstance(resource, str) or not resource
+                invalid_value = isinstance(value, bool) or not isinstance(value, (str, int, float))
+                if invalid_name or invalid_value or (isinstance(value, str) and not value.strip()):
+                    raise ProcessingJobError(f"Invalid resource quantity for {processor!r}.{kind}.{resource}")
+    if processor_name in overrides:
+        target = container.setdefault("resources", {})
+        for kind, values in overrides[processor_name].items():
+            target.setdefault(kind, {}).update(values)
+
+
 def build_runner_env(
     job_id: str,
     processor_name: str,
@@ -303,6 +325,7 @@ def build_job_manifest(  # pylint: disable=too-many-arguments
         container = {"name": CONTAINER_NAME}
         containers.insert(0, container)
 
+    apply_resource_overrides(container, job_config, processor_name)
     container["image"] = image
     container["command"] = CONVERSION_COMMAND if processor_name == "conversion" else RUNNER_COMMAND
     if processor_name == "conversion":
