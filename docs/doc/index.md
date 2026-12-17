@@ -90,11 +90,10 @@ flowchart LR
    tags or digests to ensure they resolve to the same image version.
 2. It builds the Job from the `template` of `config/processing_job.yaml` (or of the file given by
    `DPR_PROCESSING_JOB_CONFIG`). The request values are set in the parsed manifest, never substituted in the YAML
-   text. All processors use the runner container resources from the template: requests of `500m` CPU / `16Gi`
-   memory and limits of `1` CPU / `16Gi` memory by default. Change
-   `template.spec.template.spec.containers[name=eopf-runner].resources` to override them for all processors.
-   The former top-level `resources` mapping by processor is no longer supported; move custom values into the
-   template before upgrading. In Helm, the template is configured through `processingJob.config`.
+   text. The runner container's template defaults are requests of `500m` CPU / `16Gi` memory and limits of
+   `1` CPU / `16Gi` memory. The default configuration overrides S1L0's memory request and limit to `32Gi`;
+   other processors and conversions use the template unless explicitly overridden. In Helm, a nonempty
+   `processingJob.config` replaces the entire file, including its per-processor overrides.
 3. The JupyterHub token of the request, or the local Gateway's basic-auth credentials, goes in a Secret created for
    the Job and owned by it, so that Kubernetes deletes it with the Job. The S3 credentials come from the existing
    Secret named by `DPR_PROCESSING_JOB_S3_SECRET`.
@@ -110,8 +109,25 @@ flowchart LR
 |---|---|---|
 | `DPR_PROCESSING_JOB_NAMESPACE` | `processing` | Namespace of the Jobs. |
 | `DPR_PROCESSING_JOB_S3_SECRET` | (required) | Secret with the `S3_ACCESSKEY` and `S3_SECRETKEY` keys. |
-| `DPR_PROCESSING_JOB_CONFIG` | `config/processing_job.yaml` | Job template, including shared driver resources. |
+| `DPR_PROCESSING_JOB_CONFIG` | `config/processing_job.yaml` | Job template and optional per-processor resource overrides. |
 | `DPR_PROCESSING_JOB_POLL_SECONDS` | `5` | Job status polling period. |
+
+Change `template.spec.template.spec.containers[name=eopf-runner].resources` for shared defaults. The optional
+top-level `resources` mapping uses the normalized processor name, e.g. `s1l0` or `conversion`:
+
+```yaml
+resources:
+  s1l0:
+    requests:
+      memory: "32Gi"
+    limits:
+      memory: "32Gi"
+```
+
+Only specified request/limit quantities replace template values, so the template CPU settings are preserved.
+The local mode supplies a separate 4Gi template with no per-processor override. A custom Helm configuration
+must include its own `template` and `resources` mapping: it does not merge with the file in the service image.
+Ensure the target node has sufficient allocatable memory before requesting 32Gi.
 
 The service account of rs-dpr-service needs, in the Job namespace: `create` and `delete` on `jobs`, `get` on
 `jobs/status`, `create`, `patch` and `delete` on `secrets`, `list` on `pods` and `get` on `pods/log`. The

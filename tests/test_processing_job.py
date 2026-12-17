@@ -107,6 +107,74 @@ def test_job_resources_come_from_the_template():
     assert runner_container(config["template"])["resources"]["limits"]["memory"] == "16Gi"
 
 
+def test_processor_resource_overrides_merge_without_mutating_the_template():
+    """S1L0 gets its own memory allocation while CPU and unrelated processors keep their defaults."""
+    config = load_job_config(DEFAULT_CONFIG_PATH)
+    original = json.loads(json.dumps(config))
+
+    def build(processor):
+        return build_job_manifest(
+            config,
+            job_id=JOB_ID,
+            processor_name=processor,
+            image="image:tag",
+            env={},
+            namespace="processing",
+            s3_secret_name="test-secret",  # nosec B106: not an actual secret
+        )
+
+    assert runner_container(build("s1l0"))["resources"] == {
+        "requests": {"cpu": "500m", "memory": "32Gi"},
+        "limits": {"cpu": "1", "memory": "32Gi"},
+    }
+    assert runner_container(build("mockup"))["resources"] == runner_container(original["template"])["resources"]
+    assert config == original
+
+
+def test_custom_resource_override_applies_only_to_selected_processor():
+    """Deployments can configure other processors without changing the shared template."""
+    config = load_job_config(DEFAULT_CONFIG_PATH)
+    config["resources"] = {"mockup": {"limits": {"cpu": "2"}}}
+    kwargs = {
+        "job_id": JOB_ID,
+        "image": "image:tag",
+        "env": {},
+        "namespace": "processing",
+        "s3_secret_name": "test-secret",
+    }
+    mockup = runner_container(build_job_manifest(config, processor_name="mockup", **kwargs))["resources"]
+    s1l0 = runner_container(build_job_manifest(config, processor_name="s1l0", **kwargs))["resources"]
+    assert mockup["limits"] == {"cpu": "2", "memory": "16Gi"}
+    assert mockup["requests"] == {"cpu": "500m", "memory": "16Gi"}
+    assert s1l0 == runner_container(config["template"])["resources"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        None,
+        {"s1l0": None},
+        {"s1l0": {"limit": {"memory": "32Gi"}}},
+        {"s1l0": {"limits": []}},
+        {"s1l0": {"limits": {"memory": ""}}},
+    ],
+)
+def test_invalid_resource_overrides_fail_explicitly(overrides):
+    """Malformed overrides must fail rather than use the default resources."""
+    config = load_job_config(DEFAULT_CONFIG_PATH)
+    config["resources"] = overrides
+    with pytest.raises(ProcessingJobError, match="[Rr]esource|resource"):
+        build_job_manifest(
+            config,
+            job_id=JOB_ID,
+            processor_name="s1l0",
+            image="image:tag",
+            env={},
+            namespace="processing",
+            s3_secret_name="test-secret",  # nosec B106: not an actual secret
+        )
+
+
 def test_build_runner_env_maps_the_user_input_and_the_service_env(monkeypatch):
     """The runner env contains the user input and the service env, but no secret."""
     monkeypatch.setenv("S3_ENDPOINT", "https://s3.example")
