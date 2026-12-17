@@ -283,6 +283,11 @@ The output name remains `<SAFE basename before its first dot>.zarr` under the re
 the updated service. Existing CPM images do not contain the conversion entrypoint. No new Helm value or RBAC
 permission is required beyond those already used for processor Jobs.
 
+The input `input_safe_path` is a SAFE directory (`….SAFE`) or a zipped SAFE product (`….SAFE.zip`). A zipped SAFE
+product is downloaded and extracted on the local disk of the worker: the archive on S3 is not modified. The S3 reads
+are retried with long timeouts, and the download of each file is resumed where it stopped after a failed read, so
+that the conversion also works with a slow or degraded object storage.
+
 ### Sentinel-1 SLC products: S1 ARD format
 
 !!! warning "Not compatible with CPM 3.0.0"
