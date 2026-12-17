@@ -140,10 +140,14 @@ def test_custom_resource_override_applies_only_to_selected_processor():
         "image": "image:tag",
         "env": {},
         "namespace": "processing",
-        "s3_secret_name": "test-secret",
+        "s3_secret_name": "test-secret",  # nosec B105: not an actual secret
     }
-    mockup = runner_container(build_job_manifest(config, processor_name="mockup", **kwargs))["resources"]
-    s1l0 = runner_container(build_job_manifest(config, processor_name="s1l0", **kwargs))["resources"]
+    mockup = runner_container(build_job_manifest(config, processor_name="mockup", **kwargs))[
+        "resources"
+    ]  # mypy: ignore-errors
+    s1l0 = runner_container(build_job_manifest(config, processor_name="s1l0", **kwargs))[
+        "resources"
+    ]  # mypy: ignore-errors
     assert mockup["limits"] == {"cpu": "2", "memory": "16Gi"}
     assert mockup["requests"] == {"cpu": "500m", "memory": "16Gi"}
     assert s1l0 == runner_container(config["template"])["resources"]
