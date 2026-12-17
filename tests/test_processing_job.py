@@ -144,10 +144,8 @@ def test_custom_resource_override_applies_only_to_selected_processor():
     }
     mockup = runner_container(build_job_manifest(config, processor_name="mockup", **kwargs))[
         "resources"
-    ]  # mypy: ignore-errors
-    s1l0 = runner_container(build_job_manifest(config, processor_name="s1l0", **kwargs))[
-        "resources"
-    ]  # mypy: ignore-errors
+    ]  # type: ignore
+    s1l0 = runner_container(build_job_manifest(config, processor_name="s1l0", **kwargs))["resources"]  # type: ignore
     assert mockup["limits"] == {"cpu": "2", "memory": "16Gi"}
     assert mockup["requests"] == {"cpu": "500m", "memory": "16Gi"}
     assert s1l0 == runner_container(config["template"])["resources"]
