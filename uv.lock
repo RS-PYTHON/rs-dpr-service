@@ -1936,15 +1936,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/b8/02/5bf3639f5b77e9b183011c08541c5039ba3d04f5316c70312b48a8e003a9/pims-0.7.tar.gz", hash = "sha256:55907a4c301256086d2aa4e34a5361b9109f24e375c2071e1117b9491e82946b", size = 87779, upload-time = "2024-06-10T19:20:42.842Z" }
 
 [[package]]
-name = "pip"
-version = "26.3.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a0/8b/08f444d34df3d628402a0ab6ba23de930808fe69f56f4a6cd25aecbf7609/pip-26.3.1.tar.gz", hash = "sha256:ee241985dd691cdaad474d27452e5014a546fb24b174c8b6419f8b77792c6a79", size = 1934584, upload-time = "2026-12-10T06:47:35.631Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl", hash = "sha256:5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb", size = 1951159, upload-time = "2026-12-10T06:47:33.919Z" },
-]
-
-[[package]]
 name = "platformdirs"
 version = "4.14.9"
 source = { registry = "https://pypi.org/simple" }
@@ -2153,7 +2144,7 @@ wheels = [
 
 [[package]]
 name = "pygeoapi"
-version = "0.21.0"
+version = "0.25.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "babel" },
@@ -2175,9 +2166,9 @@ dependencies = [
     { name = "sqlalchemy" },
     { name = "tinydb" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/61/06/faf4daa3cb5e61508b50e1020bf20d0cd7f6f2aea11d17c719dd21eea2e2/pygeoapi-0.21.0.tar.gz", hash = "sha256:2f5b07af8c6735e8259a468766821c22909e4c00e0c872dea8767d812164fa6a", size = 322051, upload-time = "2025-08-03T15:48:01.598Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a9/dd/6b63a450553a0375cb44bf7bdbcbb826929ebb0ff473254afc9d3d361fa8/pygeoapi-0.25.0.tar.gz", hash = "sha256:db858a07bab5c1a9c12e9e855b8c041b8f81424bb09cc70bf366352f64b3c3cd", size = 394194, upload-time = "2026-12-12T14:03:44.384Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f6/62/0cd4a9fba16340fa791648afc72fc8551bfd83fed84ed14a58725fe5054f/pygeoapi-0.21.0-py2.py3-none-any.whl", hash = "sha256:c2b97676cd5a5742eeb38e9608117de66354028a7309e5b026dd6d9a24f487fc", size = 511152, upload-time = "2025-08-03T15:48:00.257Z" },
+    { url = "https://files.pythonhosted.org/packages/84/e4/3592867d5ac0b0efa5f06ce470f74911b0097e12d730cb19eae189ee39f3/pygeoapi-0.25.0-py2.py3-none-any.whl", hash = "sha256:ff6700a092e6eb7bba8917227f04621d9d99d0ee7938b7a501fbddd31c13e6f0", size = 620693, upload-time = "2026-12-12T14:03:43.229Z" },
 ]
 
 [[package]]
@@ -2632,7 +2623,7 @@ requires-dist = [
     { name = "opentelemetry-distro", specifier = ">=0.66b1,<0.67" },
     { name = "opentelemetry-exporter-otlp", specifier = ">=1.45.1,<2" },
     { name = "psycopg2", specifier = ">=2.9.11,<3" },
-    { name = "pygeoapi", specifier = ">=0.21,<0.22" },
+    { name = "pygeoapi", specifier = ">=0.21,<0.26" },
     { name = "s3fs", specifier = ">=2026.9.0" },
     { name = "sqlalchemy", specifier = ">=2.0.37,<3" },
     { name = "starlette", specifier = ">=1.4.1" },
