@@ -13,8 +13,8 @@
 # limitations under the License.
 
 """
-Check, on the dask worker and before triggering the DPR processor, that the processor can read its inputs and ADFs
-and write its outputs and temporary files, on S3 and on the disks of the worker.
+Check, in the driver and Dask workers before triggering the DPR processor, that the processor can read its inputs
+and ADFs and write its outputs and temporary files, on S3 and on the local disks.
 
 The checks run where the processor runs: they see the disks mounted on the worker and the files of its image (e.g.
 the configuration files of the L0 processors), and access S3 with s3fs, like the processor: with the storage options

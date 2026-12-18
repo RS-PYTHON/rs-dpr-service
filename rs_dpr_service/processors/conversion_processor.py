@@ -14,18 +14,17 @@
 
 """Conversion Processor for converting a legacy product (safe format) into new Zarr format"""
 
+import asyncio
 import os
 import uuid
 
 import fsspec
-from dask.distributed import Client
 from pygeoapi.process.manager.postgresql import (
     PostgreSQLManager,  # pylint: disable=C0302
 )
 from pygeoapi.util import JobStatus
 
-from rs_dpr_service.dask.call_dask import S3_ENV_VARS, ClusterInfo, convert_safe_to_zarr
-from rs_dpr_service.dask.worker_diagnostics import explain_task_failure
+from rs_dpr_service.dask.call_dask import ClusterInfo
 from rs_dpr_service.processors.generic_processor import GenericProcessor
 from rs_dpr_service.utils.logging import Logging
 
@@ -33,7 +32,7 @@ logger = Logging.default(__name__)
 
 
 class ConversionProcessor(GenericProcessor):
-    """Runs an legacy product (safe format) conversion into new zarr format as a Dask job via subprocess."""
+    """Run SAFE to Zarr conversion in a Kubernetes Job using the CPM image."""
 
     def __init__(self, db_process_manager: PostgreSQLManager, cluster_info: ClusterInfo):
         """
@@ -109,9 +108,7 @@ class ConversionProcessor(GenericProcessor):
             zarr_format = data.get("zarr_format", 2)
             if not isinstance(zarr_format, int) or zarr_format not in (2, 3):
                 raise ValueError("zarr_format must be 2 or 3")
-            s3_fs = self._check_s3_config()
-            self._check_input_output_uris(s3_fs, data)
-            self._check_write_permission(s3_fs, data["output_zarr_dir_path"])
+            await asyncio.to_thread(self._validate_storage, data)
         except Exception as e:  # pylint: disable=broad-exception-caught
             msg = str(e)
             logger.error(f"Conversion failed: {msg}")
@@ -121,44 +118,8 @@ class ConversionProcessor(GenericProcessor):
         # Start execution
         return await super().execute(data, outputs)
 
-    def manage_dask_tasks(self, dask_client: Client | None, data: dict):
-        """
-        Schedule SAFE to Zarr conversion on the Dask cluster using a nested subprocess task.
-        """
-        if not dask_client:
-            raise RuntimeError("Dask client is undefined")
-
-        # Log start
-        self.job_logger.log_job_execution(JobStatus.running, 5, "Preparing conversion")
-        try:
-            # extract input parameter values
-            safe_uri = data.get("input_safe_path")
-            out_dir = data.get("output_zarr_dir_path", "").rstrip("/")
-            basename = str(safe_uri).rsplit("/", 1)[-1].split(".", 1)[0]
-            zarr_uri = f"{out_dir}/{basename}.zarr"
-
-            # submit the task
-            cfg = {
-                "safe_uri": safe_uri,
-                "zarr_uri": zarr_uri,
-                "safe_s3_config": data.get("safe_s3_config", {}),
-                "zarr_s3_config": data.get("zarr_s3_config", {}),
-                "zarr_format": data.get("zarr_format", 2),
-            }
-            # The dask worker environment doesn't contain the S3 bucket credentials: pass ours
-            s3_env = {key: os.environ[key] for key in S3_ENV_VARS}
-            future = dask_client.submit(convert_safe_to_zarr, cfg, s3_env, self.job_logger.job_id)
-            self.job_logger.log_job_execution(JobStatus.running, 50, "Conversion job submitted to cluster")
-
-            # wait for result
-            res = future.result()
-            self.job_logger.log_job_execution(JobStatus.successful, 100, res)
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            # The conversion subprocess error already starts with "Conversion failed:"
-            msg = str(e) if str(e).startswith("Conversion failed") else f"Conversion failed: {e}"
-            if diagnostic := explain_task_failure(dask_client, e):
-                msg += f"\n{diagnostic}"
-            logger.error(msg)
-            self.job_logger.log_job_execution(JobStatus.failed, None, msg)
-        finally:
-            dask_client.close()
+    def _validate_storage(self, data: dict):
+        """Keep blocking S3 validation outside the API event loop."""
+        s3_fs = self._check_s3_config()
+        self._check_input_output_uris(s3_fs, data)
+        self._check_write_permission(s3_fs, data["output_zarr_dir_path"])

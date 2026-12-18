@@ -19,10 +19,8 @@ import copy
 import os
 import traceback
 
-from dask.distributed import (  # LocalCluster,
-    Client,
-)
 from opentelemetry import trace
+from opentelemetry.propagate import inject
 from opentelemetry.trace.span import Span
 from pygeoapi.process.base import BaseProcessor
 from pygeoapi.process.manager.postgresql import (
@@ -34,10 +32,15 @@ from rs_dpr_service.dask import call_dask
 from rs_dpr_service.dask.call_dask import ClusterInfo
 from rs_dpr_service.dask.dask_cluster_handler import DaskClusterHandler
 from rs_dpr_service.dask.worker_diagnostics import explain_task_failure
+from rs_dpr_service.processing_job import (
+    ProcessingJobError,
+    ProcessingJobLauncher,
+    build_runner_env,
+)
 from rs_dpr_service.utils.init_opentelemetry import record_error, start_span
 from rs_dpr_service.utils.job_logger import JobLogger
 from rs_dpr_service.utils.logging import Logging
-from rs_dpr_service.utils.settings import LOCAL_MODE, ExperimentalConfig, env_bool
+from rs_dpr_service.utils.settings import LOCAL_MODE, env_bool
 
 logger = Logging.default(__name__)
 
@@ -68,25 +71,25 @@ class GenericProcessor(BaseProcessor):
 
     async def get_tasktable(self):
         """Return the EOPF tasktable for a given module and class names"""
+        return await asyncio.to_thread(self._get_tasktable)
+
+    def _get_tasktable(self):
+        """Retrieve the tasktable without blocking the service event loop."""
         dask_client = self.cluster_handler.setup_dask_connection(self.job_logger.job_id)
 
         try:
             # Extract span infos to send to Dask
             span_context = trace.get_current_span().get_span_context()
 
-            dpr_processor = call_dask.ProcessorCaller(
+            tasktable_caller = call_dask.TaskTableCaller(
                 caller_env=dict(os.environ),
                 span_context=span_context,
-                dask_gateway_address=self.cluster_handler.dask_gateway_address,
-                cluster_info=self.cluster_handler.cluster_info,
-                processor_name=self.get_processor_name(),
                 job_id=self.job_logger.job_id,
-                data={},  # not used for the tasktables
             )
 
             # Run processor in the dask client
             task_table_task = dask_client.submit(
-                dpr_processor.get_tasktable,
+                tasktable_caller.get_tasktable,
                 module_name=self.tasktable_module,
                 class_name=self.tasktable_class,
                 pure=False,  # disable cache
@@ -139,13 +142,7 @@ class GenericProcessor(BaseProcessor):
         data: dict,
     ) -> tuple[str, dict]:
         """
-        Method used to trigger dask distributed streaming process.
-        It creates dask client object, gets the external dpr_payload sources access token
-        Prepares the tasks for execution
-        Manage eventual runtime exceptions
-
-        Args:
-            catalog_collection (str): Name of the catalog collection.
+        Submit and monitor the Kubernetes Job without blocking the event loop.
 
         Returns:
             tuple: tuple of MIME type and process response (dictionary containing the job ID and a
@@ -157,125 +154,78 @@ class GenericProcessor(BaseProcessor):
             debug_data["jupyter_token"] = f"{data['jupyter_token'][:2]}***{data['jupyter_token'][-3:]}"
         logger.debug(f"Starting main loop for {debug_data}")
 
+        self.job_logger.log_job_execution(JobStatus.running, 0, "Submitting the processing Kubernetes Job")
         try:
-            experimental_config = ExperimentalConfig(**data.get("experimental_config", {}))
-
-            # For testing: run the eopf-cpm scheduler on local.
-            # It will then init a dask LocalCluster instance itself.
-            if LOCAL_MODE and experimental_config.local_cluster.enabled:
-                dask_client = None
-
-            # Nominal case: run the eopf-cpm scheduler on a dedicated cluster pod, not locally.
-            # This call is blocking (connection to the dask gateway, cluster scaling, ...) so run it
-            # in a thread, else the event loop is frozen (e.g. the SSE log streams and health checks).
-            else:
-                dask_client = await asyncio.to_thread(
-                    self.cluster_handler.setup_dask_connection,
-                    self.job_logger.job_id,
-                )
-        except KeyError as ke:
-            return self.job_logger.log_job_execution(
-                JobStatus.failed,
-                0,
-                f"Failed to start the dpr-service process: No env var {ke} found",
-                log_exception=True,
-            )
-        except Exception:  # pylint: disable=broad-exception-caught
-            return self.job_logger.log_job_execution(
-                JobStatus.failed,
-                0,
-                f"Failed to start the dpr-service process: {traceback.format_exc()}",
-                log_exception=True,
-            )
-
-        self.job_logger.log_job_execution(JobStatus.running, 0, "Sending task to the dask cluster")
-
-        # Manage dask tasks in a separate thread
-        # starting a thread for managing the dask callbacks
-        logger.debug("Starting tasks monitoring thread")
-        try:
-            await asyncio.to_thread(
-                self.manage_dask_tasks,
-                dask_client,
-                data,
-            )
+            await asyncio.to_thread(self.manage_processing_job, data)
         except Exception:  # pylint: disable=broad-exception-caught
             self.job_logger.log_job_execution(
                 JobStatus.failed,
                 0,
-                f"Error from tasks monitoring thread: {traceback.format_exc()}",
+                f"Error from the processing Job monitoring thread: {traceback.format_exc()}",
                 log_exception=True,
             )
 
-        # cleanup by disconnecting the dask client
-        if dask_client:
-            await asyncio.to_thread(dask_client.close)
-
         return self.job_logger.get_execute_result()
 
-    def manage_dask_tasks(self, dask_client: Client | None, data: dict):
-        """
-        Manages Dask tasks where the dpr processor is started.
-        """
-        if dask_client:
-            logger.info(f"Processing tasks monitoring started with dask client {dask_client}")
-        res = None
-
-        self.job_logger.log_job_execution(
-            JobStatus.running,
-            50,
-            "In progress",
-        )
+    def manage_processing_job(self, data: dict):
+        """Run the processing in a Kubernetes Job and wait for its end."""
+        job_id = self.job_logger.job_id
         processor_name = self.get_processor_name()
-        with start_span(__name__, f"dpr_manage_dask_tasks_{processor_name}") as span:
+        with start_span(__name__, f"dpr_processing_job_{processor_name}") as span:
             try:
-                # Build the processor caller with span context
-                dpr_processor = call_dask.ProcessorCaller(
-                    caller_env=dict(os.environ),
-                    span_context=span.get_span_context(),
-                    dask_gateway_address=self.cluster_handler.dask_gateway_address,
-                    cluster_info=self.cluster_handler.cluster_info,
-                    processor_name=processor_name,
-                    job_id=self.job_logger.job_id,
-                    data=data,
-                )
+                # Fills cluster_info.cluster_instance if only the label is given
+                report = self.cluster_handler.resolve_cluster()
 
-                # Nominal usecase: run processor in the dask client
-                if dask_client:
-                    dpr_task = dask_client.submit(
-                        dpr_processor.run_processor,
-                        pure=False,  # disable cache
+                # Run the driver with the image of the Dask workers, so they have the same package versions
+                image = (report.options or {}).get("image")
+                if not image:
+                    raise ProcessingJobError(
+                        f"No image found in the options of Dask cluster {report.name!r}",
                     )
 
-                # Specific case for local debugging
-                else:
-                    dpr_task = None
-                    res = dpr_processor.run_processor()
+                carrier: dict[str, str] = {}
+                inject(carrier)
+                env = build_runner_env(
+                    job_id=job_id,
+                    processor_name=processor_name,
+                    data=data,
+                    cluster_info=self.cluster_handler.cluster_info,
+                    dask_gateway_address=self.cluster_handler.dask_gateway_address,
+                    trace_carrier=carrier,
+                )
+                launcher = ProcessingJobLauncher()
+                credentials = {}
+                if processor_name != "conversion":
+                    credentials = (
+                        {
+                            "LOCAL_DASK_USERNAME": os.environ["LOCAL_DASK_USERNAME"],
+                            "LOCAL_DASK_PASSWORD": os.environ["LOCAL_DASK_PASSWORD"],
+                        }
+                        if LOCAL_MODE
+                        else {"JUPYTERHUB_API_TOKEN": self.cluster_handler.cluster_info.jupyter_token}
+                    )
+                name = launcher.submit(
+                    job_id,
+                    processor_name,
+                    image,
+                    env,
+                    credentials,
+                )
+                self.job_logger.log_job_execution(
+                    JobStatus.running,
+                    50,
+                    f"Kubernetes Job {name!r} created; waiting for pod",
+                )
+                result = launcher.wait(name, job_id, conversion=processor_name == "conversion")
 
+            except ProcessingJobError as e:
+                self._handle_error(span, e, str(e))
+                return
             except Exception as e:  # pylint: disable=broad-exception-caught
-                if not dask_client:
-                    logger.exception(traceback.format_exc())
-                    raise
-                self._handle_error(span, e, f"Submitting task to dask cluster failed: {traceback.format_exc()}")
+                self._handle_error(span, e, f"Processing Job failed: {traceback.format_exc()}")
                 return
 
-            try:
-                if dpr_task:
-                    res = dpr_task.result()  # This will raise the exception from the task if it failed
-                    logger.info("%s Task streaming completed", dpr_task.key)
-
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                error_msg = f"Processing task failed: {traceback.format_exc()}"
-                if diagnostic := explain_task_failure(dask_client, e):
-                    error_msg += f"\n{diagnostic}"
-                self._handle_error(span, e, error_msg)
-                return
-
-        # Update status and insert the result of the dask task in the jobs table
-        self.job_logger.log_job_execution(JobStatus.successful, 100, str(res))
-
-        # Update the subscribers for token refreshment
-        logger.info("Tasks monitoring finished")
+        self.job_logger.log_job_execution(JobStatus.successful, 100, result)
 
     def _handle_error(self, span: Span, e: Exception, error_msg: str):
         record_error(span, e)

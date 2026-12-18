@@ -46,6 +46,28 @@ from rs_dpr_service.utils.logging import EOPF_OUTPUT_LOG_ATTR
 from .conftest import get_cluster_info
 
 
+def test_lifespan_initializes_database_without_blocking(mocker, tmp_path):
+    """Initialize the database outside the event loop after activating BlockBuster."""
+    path = tmp_path / "database-config"
+    path.write_text("config", encoding="utf-8")
+    manager = mocker.Mock()
+    app = mocker.Mock()
+    init_blockbuster = mocker.patch.object(main_module, "init_blockbuster")
+
+    def init_database():
+        assert path.read_text(encoding="utf-8") == "config"
+        return manager
+
+    mocker.patch.object(main_module, "init_db", side_effect=init_database)
+
+    async def run():
+        async with main_module.app_lifespan(app):
+            assert app.state.process_manager is manager
+            init_blockbuster.assert_called_once_with()
+
+    asyncio.run(run())
+
+
 def job_record(identifier: str, status: str = "running") -> dict:
     """Create a database-shaped job payload for endpoint tests."""
     return {
@@ -484,6 +506,45 @@ async def test_get_job_logs_endpoint_streams_buffered_and_new_logs(mocker):
 
 
 @pytest.mark.asyncio
+async def test_job_lifecycle_and_package_list_are_streamed_as_separate_events(mocker, monkeypatch):
+    """Keep Kubernetes lifecycle messages and a multiline package list visible in the SSE stream."""
+    process_manager = mocker.Mock()
+    monkeypatch.setattr(main_module.app.state, "process_manager", process_manager, raising=False)
+    process_manager.get_job.return_value = job_record("job-package")
+    main_module.job_log_handler.clear("job-package")
+    mocker.patch("rs_dpr_service.processing_job.watch.Watch").return_value.stream.return_value = iter(
+        [
+            "2026-12-10 10:00:00,000 - __main__ - DEBUG - [JOB:job-package] Python package versions:",
+            "[",
+            '  "a==1",',
+            '  "b==2"',
+            "]",
+        ],
+    )
+    launcher = main_module.ProcessingJobLauncher(
+        mocker.Mock(namespace="processing"),
+        batch_api=mocker.Mock(),
+        core_api=mocker.Mock(),
+    )
+    logging.getLogger("rs_dpr_service.processing_job").info("[JOB:job-package] Kubernetes pod 'pod-1' is Running")
+    launcher._relay_logs("pod-1", "job-package")  # pylint: disable=protected-access
+
+    response = await main_module.get_job_logs_endpoint(logs_request(mocker, [False, True]), "job-package")
+    body_iterator = response.body_iterator
+    try:
+        await anext(body_iterator)
+        lifecycle = await anext(body_iterator)
+        packages = await anext(body_iterator)
+        assert "Kubernetes pod 'pod-1' is Running" in lifecycle
+        assert 'Python package versions:\ndata: [\ndata:   "a==1",\ndata:   "b==2"\ndata: ]\n\n' in packages
+        with pytest.raises(StopAsyncIteration):
+            await anext(body_iterator)
+    finally:
+        await body_iterator.aclose()
+        main_module.job_log_handler.clear("job-package")
+
+
+@pytest.mark.asyncio
 async def test_get_job_logs_endpoint_resumes_from_last_event_id(mocker):
     """Test that a reconnecting client only receives the logs after its Last-Event-ID."""
     process_manager = mocker.Mock()
@@ -562,9 +623,7 @@ def test_get_jobs_endpoint_returns_404_on_error(client, mocker):
 
 def test_delete_job_endpoint_success(client, mocker):
     """Test the delete job endpoint when the job exists."""
-    cancel_event = mocker.Mock()
-    cancel_event.client = True
-    mocker.patch("rs_dpr_service.main.distributed.Event", return_value=cancel_event)
+    launcher = mocker.patch("rs_dpr_service.main.ProcessingJobLauncher")
     process_manager = mocker.Mock()
     client.app.state.process_manager = process_manager
     process_manager.get_job.return_value = copy.deepcopy(job_record("job-1"))
@@ -579,15 +638,13 @@ def test_delete_job_endpoint_success(client, mocker):
     )
     assert response.status_code == 200
     assert response.json() == expected_job
-    cancel_event.set.assert_called_once()
+    launcher.return_value.delete.assert_called_once_with("job-1")
     process_manager.delete_job.assert_called_once_with("job-1")
 
 
 def test_delete_job_endpoint_returns_404_for_unknown_job(client, mocker):
     """Test the delete job endpoint when the job does not exist."""
-    cancel_event = mocker.Mock()
-    cancel_event.client = False
-    mocker.patch("rs_dpr_service.main.distributed.Event", return_value=cancel_event)
+    launcher = mocker.patch("rs_dpr_service.main.ProcessingJobLauncher")
     process_manager = mocker.Mock()
     client.app.state.process_manager = process_manager
     process_manager.get_job.side_effect = main_module.JobNotFoundError
@@ -596,7 +653,7 @@ def test_delete_job_endpoint_returns_404_for_unknown_job(client, mocker):
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Job with ID unknown-job not found"
-    cancel_event.set.assert_not_called()
+    launcher.return_value.delete.assert_called_once_with("unknown-job")
 
 
 def test_variable_processors(client, mocker, monkeypatch):
