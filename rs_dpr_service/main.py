@@ -60,7 +60,11 @@ from rs_dpr_service.processors.eopf_processors import (
     S3L1OLCIProcessor,
     S3L2OLCIProcessor,
 )
-from rs_dpr_service.processors.generic_processor import GenericProcessor
+from rs_dpr_service.processors.generic_processor import (
+    GenericProcessor,
+    stop_processing_tasks,
+)
+from rs_dpr_service.utils.executors import run_blocking, shutdown_blocking_pools
 from rs_dpr_service.utils.init_opentelemetry import (
     init_traces,
     record_error,
@@ -257,11 +261,13 @@ async def app_lifespan(fastapi_app: FastAPI):
     # fastapi_app.state.dask_cluster = cluster
 
     # Yield control back to the application (this is where the app will run)
-    yield
-
-    # Shutdown logic (cleanup)
-    logger.info("Shutting down the application...")
-    logger.info("Application gracefully stopped...")
+    try:
+        yield
+    finally:
+        logger.info("Shutting down the application...")
+        await stop_processing_tasks()
+        shutdown_blocking_pools()
+        logger.info("Application gracefully stopped...")
 
 
 def build_cluster_info(data: dict) -> ClusterInfo:
@@ -321,7 +327,8 @@ async def get_resource(request: Request, resource: str):
         processor_name = api.config["resources"][resource]["processor"]["name"]
         if processor_name in processor_types:
             processor_type = processor_types[processor_name]
-            task_table = await processor_type(app.state.process_manager, cluster_info).get_tasktable()
+            processor = await asyncio.to_thread(processor_type, app.state.process_manager, cluster_info)
+            task_table = await processor.get_tasktable()
             return JSONResponse(status_code=HTTP_200_OK, content=task_table)
 
 
@@ -414,9 +421,8 @@ async def execute_process(request: Request, resource: str):  # pylint: disable=u
             if processor_name in processor_types:
                 processor_type = processor_types[processor_name]
                 # Asynchronously execute the dpr process in the dask cluster
-                _, dpr_status = await processor_type(app.state.process_manager, cluster_info).execute(
-                    valid_body,
-                )  # type: ignore
+                processor = await asyncio.to_thread(processor_type, app.state.process_manager, cluster_info)
+                _, dpr_status = await processor.execute(valid_body)
 
                 # Get identifier of the current job
                 status_dict = {
@@ -427,7 +433,8 @@ async def execute_process(request: Request, resource: str):  # pylint: disable=u
                     "dismissed": HTTP_500_INTERNAL_SERVER_ERROR,
                 }
                 id_key = [status for status in status_dict if status in dpr_status][0]
-                formatted_job_data = format_job_data(app.state.process_manager.get_job(dpr_status[id_key]))
+                job = await asyncio.to_thread(app.state.process_manager.get_job, dpr_status[id_key])
+                formatted_job_data = format_job_data(job)
                 await validate_response(request, formatted_job_data, HTTP_201_CREATED)
                 span.set_status(StatusCode.OK, str(formatted_job_data))
                 return JSONResponse(status_code=HTTP_201_CREATED, content=formatted_job_data)
@@ -515,7 +522,7 @@ async def get_job_logs_endpoint(request: Request, job_id=Annotated[str, Path(...
 async def get_job_status_endpoint(request: Request, job_id=Annotated[str, Path(..., title="The ID of the job")]):
     """Used to get status of processing job."""
     try:
-        job = app.state.process_manager.get_job(job_id)
+        job = await asyncio.to_thread(app.state.process_manager.get_job, job_id)
     except JobNotFoundError:  # pylint: disable=W0718
         # Handle case when job_id is not found
         return JSONResponse(status_code=HTTP_404_NOT_FOUND, content=f"Job with ID {job_id} not found")
@@ -531,7 +538,8 @@ async def get_jobs_endpoint(request: Request):
     """Returns the status of all jobs from database."""
     try:
         # Generate an output conform to OGC process specifications
-        formatted_jobs_data = format_jobs_data(app.state.process_manager.get_jobs())
+        jobs = await asyncio.to_thread(app.state.process_manager.get_jobs)
+        formatted_jobs_data = format_jobs_data(jobs)
         await validate_response(request, formatted_jobs_data)
         return JSONResponse(status_code=HTTP_200_OK, content=formatted_jobs_data)
     except Exception as e:  # pylint: disable=W0718
@@ -545,17 +553,18 @@ async def delete_job_endpoint(request: Request, job_id=Annotated[str, Path(..., 
 
     # Delete the processing Job: its pod receives SIGTERM and the runner stops EOPF
     try:
-        await asyncio.to_thread(ProcessingJobLauncher().delete, job_id)
+        launcher = await run_blocking("kubernetes", ProcessingJobLauncher)
+        await run_blocking("kubernetes", launcher.delete, job_id)
     except Exception:  # pylint: disable=broad-exception-caught
         logger.exception(f"Failed to delete the processing Kubernetes Job of job {job_id!r}")
 
     try:
-        job = app.state.process_manager.get_job(job_id)
+        job = await asyncio.to_thread(app.state.process_manager.get_job, job_id)
     # Handle case when job_id is not found
     except JobNotFoundError:  # pylint: disable=W0718
         return JSONResponse(status_code=HTTP_404_NOT_FOUND, content=f"Job with ID {job_id} not found")
 
-    app.state.process_manager.delete_job(job_id)
+    await asyncio.to_thread(app.state.process_manager.delete_job, job_id)
 
     # Create job response with a status message to confirm the job deletion
     job["message"] = f"Job {job_id} deleted successfully"

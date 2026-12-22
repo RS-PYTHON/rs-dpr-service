@@ -26,6 +26,7 @@ from pygeoapi.util import JobStatus
 
 from rs_dpr_service.dask.call_dask import ClusterInfo
 from rs_dpr_service.processors.generic_processor import GenericProcessor
+from rs_dpr_service.utils.executors import run_blocking
 from rs_dpr_service.utils.logging import Logging
 
 logger = Logging.default(__name__)
@@ -108,11 +109,11 @@ class ConversionProcessor(GenericProcessor):
             zarr_format = data.get("zarr_format", 2)
             if not isinstance(zarr_format, int) or zarr_format not in (2, 3):
                 raise ValueError("zarr_format must be 2 or 3")
-            await asyncio.to_thread(self._validate_storage, data)
+            await run_blocking("dask", self._validate_storage, data)
         except Exception as e:  # pylint: disable=broad-exception-caught
             msg = str(e)
             logger.error(f"Conversion failed: {msg}")
-            self.job_logger.log_job_execution(JobStatus.failed, None, msg)
+            await asyncio.to_thread(self.job_logger.log_job_execution, JobStatus.failed, None, msg)
             return self.job_logger.get_execute_result()
 
         # Start execution
