@@ -23,12 +23,15 @@ import contextlib
 import copy
 import json
 import logging
+import threading
 from dataclasses import asdict
 from datetime import datetime
 from importlib import reload
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import rs_dpr_service.main as main_module
@@ -40,6 +43,11 @@ from rs_dpr_service.main import (
     format_job_data,
     format_jobs_data,
     init_db,
+)
+from rs_dpr_service.processing_job import DEFAULT_CONFIG_PATH, ProcessingJobSettings
+from rs_dpr_service.processors.generic_processor import (
+    processing_tasks,
+    stop_processing_tasks,
 )
 from rs_dpr_service.utils.logging import EOPF_OUTPUT_LOG_ATTR
 
@@ -68,6 +76,32 @@ def test_lifespan_initializes_database_without_blocking(mocker, tmp_path):
     asyncio.run(run())
 
 
+async def test_lifespan_cancels_local_monitors_without_failing_the_processing(mocker):
+    """Stop the in-process monitor on shutdown, leaving the Kubernetes execution independent."""
+    manager = mocker.Mock()
+    mocker.patch.object(main_module, "init_db", return_value=manager)
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def monitor(_data):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async with main_module.app_lifespan(main_module.app):
+        processor = main_module.GenericProcessor(manager, get_cluster_info())
+        mocker.patch.object(processor, "manage_processing_job", side_effect=monitor)
+        await processor.execute({})
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task = next(iter(processing_tasks))
+    assert task.cancelled()
+    assert stopped.is_set()
+    assert not processing_tasks
+    assert all(call.args[1]["status"] != "failed" for call in manager.update_job.call_args_list)
+
+
 def job_record(identifier: str, status: str = "running") -> dict:
     """Create a database-shaped job payload for endpoint tests."""
     return {
@@ -80,6 +114,115 @@ def job_record(identifier: str, status: str = "running") -> dict:
         "updated": datetime(2026, 4, 20, 11, 0, 0),
         "processID": "mockup",
     }
+
+
+@pytest.mark.parametrize("blocked_pool", [None, "kubernetes", "dask"])
+async def test_api_remains_responsive_with_fifty_active_monitors(mocker, monkeypatch, blocked_pool):
+    """Launch and query jobs while 50 monitors run, even when a dedicated pool is saturated."""
+    loop = asyncio.get_running_loop()
+    all_monitored = asyncio.Event()
+    pool_saturated = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    lock = threading.Lock()
+    observed: set[str] = set()
+    blocked_calls = 0
+    slow_kubernetes = False
+
+    def block_call():
+        nonlocal blocked_calls
+        with lock:
+            blocked_calls += 1
+            if blocked_calls == 8:
+                loop.call_soon_threadsafe(pool_saturated.set)
+        if not release.wait(10):
+            raise TimeoutError("Test did not release the blocked I/O")
+        return {}
+
+    def read_status(name, _namespace, **kwargs):
+        assert kwargs["_request_timeout"] == (5, 30)
+        if slow_kubernetes:
+            block_call()
+        with lock:
+            observed.add(name)
+            if len(observed) >= 50:
+                loop.call_soon_threadsafe(all_monitored.set)
+        return SimpleNamespace(status=SimpleNamespace(succeeded=1 if finished.is_set() else None, conditions=[]))
+
+    manager = mocker.Mock()
+    manager.get_job.side_effect = job_record
+    manager.get_jobs.return_value = {"jobs": [job_record("existing-job")]}
+    monkeypatch.setattr(main_module.app.state, "process_manager", manager, raising=False)
+    monkeypatch.setitem(main_module.processor_types, "mockup", main_module.GenericProcessor)
+    mocker.patch(
+        "rs_dpr_service.processors.generic_processor.DaskClusterHandler.resolve_cluster",
+        return_value=SimpleNamespace(options={"image": "processor:test"}),
+    )
+    batch = mocker.Mock()
+    batch.read_namespaced_job_status.side_effect = read_status
+    batch.create_namespaced_job.return_value = SimpleNamespace(metadata=SimpleNamespace(uid="uid"))
+    core = mocker.Mock()
+    core.list_namespaced_pod.return_value = SimpleNamespace(items=[])
+    launcher = main_module.ProcessingJobLauncher(
+        ProcessingJobSettings("processing", DEFAULT_CONFIG_PATH, "test-secret", poll_seconds=0.01),
+        batch_api=batch,
+        core_api=core,
+    )
+    mocker.patch("rs_dpr_service.processors.generic_processor.ProcessingJobLauncher", return_value=launcher)
+    body = {
+        **asdict(get_cluster_info()),
+        "s3_config_dir": "s3://test/config",
+        "payload_subpath": "payload.yaml",
+        "s3_report_dir": "s3://test/reports",
+    }
+    tasktable_tasks = []
+    try:
+        async with AsyncClient(transport=ASGITransport(app=main_module.app), base_url="http://testserver") as http:
+            launches = await asyncio.wait_for(
+                asyncio.gather(*(http.post("/dpr/processes/mockup/execution", json=body) for _ in range(50))),
+                timeout=5,
+            )
+            assert all(response.status_code == 201 for response in launches)
+            identifiers = [response.json()["jobID"] for response in launches]
+            assert len(set(identifiers)) == 50
+            await asyncio.wait_for(all_monitored.wait(), timeout=5)
+            assert len(processing_tasks) == 50
+
+            if blocked_pool == "kubernetes":
+                slow_kubernetes = True
+            elif blocked_pool == "dask":
+                processor = main_module.GenericProcessor(manager, get_cluster_info())
+                mocker.patch.object(processor, "_get_tasktable", side_effect=block_call)
+                tasktable_tasks = [asyncio.create_task(processor.get_tasktable()) for _ in range(8)]
+            if blocked_pool:
+                await asyncio.wait_for(pool_saturated.wait(), timeout=5)
+
+            responses = await asyncio.wait_for(
+                asyncio.gather(
+                    *(http.get(f"/dpr/jobs/{identifier}") for identifier in identifiers),
+                    http.get("/dpr/jobs"),
+                    http.post("/dpr/processes/mockup/execution", json=body),
+                ),
+                timeout=2,
+            )
+            assert all(response.status_code == 200 for response in responses[:-1])
+            assert responses[-1].status_code == 201
+            assert [response.json()["jobID"] for response in responses[:50]] == identifiers
+            assert responses[-2].json()["jobs"][0]["jobID"] == "existing-job"
+            assert not finished.is_set()
+
+            finished.set()
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tuple(processing_tasks), *tasktable_tasks), timeout=5)
+            assert not processing_tasks
+            statuses = [call.args[1]["status"] for call in manager.update_job.call_args_list]
+            assert statuses.count("successful") == 51
+            assert "failed" not in statuses
+    finally:
+        finished.set()
+        release.set()
+        await asyncio.gather(*tasktable_tasks, return_exceptions=True)
+        await stop_processing_tasks()
 
 
 def test_build_cluster_info_all_fields():

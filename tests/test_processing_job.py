@@ -14,6 +14,7 @@
 
 """Tests for rs_dpr_service.processing_job."""
 
+import asyncio
 import json
 import logging
 from contextlib import contextmanager
@@ -27,6 +28,7 @@ from urllib3.exceptions import ProtocolError
 
 from rs_dpr_service.processing_job import (
     DEFAULT_CONFIG_PATH,
+    KUBERNETES_REQUEST_TIMEOUT,
     ProcessingJobError,
     ProcessingJobLauncher,
     ProcessingJobSettings,
@@ -293,7 +295,11 @@ def test_submit_deletes_the_secret_when_the_job_creation_fails(launcher):
             {"JUPYTERHUB_API_TOKEN": "user-token"},  # nosec B105: test-only fake token
         )
 
-    launcher.core.delete_namespaced_secret.assert_called_once_with(JOB_NAME, "processing")
+    launcher.core.delete_namespaced_secret.assert_called_once_with(
+        JOB_NAME,
+        "processing",
+        _request_timeout=KUBERNETES_REQUEST_TIMEOUT,
+    )
 
 
 def make_pod(phase: str, terminated=None, waiting=None):
@@ -311,26 +317,52 @@ def make_job(succeeded=None, failed_reason=None):
     return NS(status=NS(succeeded=succeeded, conditions=conditions))
 
 
-def test_wait_returns_when_the_job_succeeds_and_relays_the_logs(launcher):
+async def test_wait_returns_when_the_job_succeeds_and_relays_the_logs(launcher):
     """wait() relays the pod logs and returns on success."""
     launcher.batch.read_namespaced_job_status.side_effect = [make_job(), make_job(succeeded=1)]
     launcher.core.list_namespaced_pod.return_value = NS(items=[make_pod("Running")])
 
-    assert launcher.wait(JOB_NAME, JOB_ID) == "{}"
+    assert await launcher.wait(JOB_NAME, JOB_ID) == "{}"
 
     relay_args = launcher._relay_logs.call_args.args  # pylint: disable=protected-access
     assert relay_args[:2] == ("pod-1", JOB_ID)
     assert relay_args[2].is_set()  # The relay stops reconnecting once the Job is finished
 
 
-def test_job_lifecycle_logs_reach_the_job_stream_once(launcher, mocker):
+async def test_cancelled_monitor_stops_log_relay_without_blocking_the_api(launcher, mocker):
+    """Cancellation must not wait 30 seconds for a live log thread or delete the Kubernetes Job."""
+    started = asyncio.Event()
+    relay = mocker.Mock()
+    relay.is_alive.return_value = True
+    stop = None
+
+    def start_logs(_pod, _job_id, stop_event):
+        nonlocal stop
+        stop = stop_event
+        started.set()
+        return relay
+
+    launcher.batch.read_namespaced_job_status.return_value = make_job()
+    launcher.core.list_namespaced_pod.return_value = NS(items=[make_pod("Running")])
+    mocker.patch.object(launcher, "_start_log_thread", side_effect=start_logs)
+    monitor = asyncio.create_task(launcher.wait(JOB_NAME, JOB_ID))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    monitor.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(monitor, timeout=0.5)
+    assert stop is not None and stop.is_set()
+    relay.join.assert_not_called()
+    launcher.batch.delete_namespaced_job.assert_not_called()
+
+
+async def test_job_lifecycle_logs_reach_the_job_stream_once(launcher):
     """Expose creation and observed pod phases, without claiming readiness early."""
     job_logger = logging.getLogger("rs_dpr_service.processing_job")
     handler = JobLogHandler()
     job_logger.addHandler(handler)
     try:
         launcher.batch.create_namespaced_job.return_value = NS(metadata=NS(uid="uid"))
-        launcher.submit(JOB_ID, "mockup", "image:tag", {}, {})
+        await asyncio.to_thread(launcher.submit, JOB_ID, "mockup", "image:tag", {}, {})
         launcher.batch.read_namespaced_job_status.side_effect = [
             make_job(),
             make_job(),
@@ -345,8 +377,7 @@ def test_job_lifecycle_logs_reach_the_job_stream_once(launcher, mocker):
             NS(items=[make_pod("Running")]),
             NS(items=[make_pod("Running")]),
         ]
-        mocker.patch("rs_dpr_service.processing_job.time.sleep")
-        launcher.wait(JOB_NAME, JOB_ID)
+        await launcher.wait(JOB_NAME, JOB_ID)
     finally:
         job_logger.removeHandler(handler)
 
@@ -362,7 +393,7 @@ def test_job_lifecycle_logs_reach_the_job_stream_once(launcher, mocker):
     assert "is Running" in messages[3]
 
 
-def test_wait_reports_a_pod_already_completed_without_claiming_running(launcher):
+async def test_wait_reports_a_pod_already_completed_without_claiming_running(launcher):
     """A fast pod can finish before the first poll."""
     job_logger = logging.getLogger("rs_dpr_service.processing_job")
     handler = JobLogHandler()
@@ -370,7 +401,7 @@ def test_wait_reports_a_pod_already_completed_without_claiming_running(launcher)
     try:
         launcher.batch.read_namespaced_job_status.return_value = make_job(succeeded=1)
         launcher.core.list_namespaced_pod.return_value = NS(items=[make_pod("Succeeded")])
-        launcher.wait(JOB_NAME, JOB_ID)
+        await launcher.wait(JOB_NAME, JOB_ID)
     finally:
         job_logger.removeHandler(handler)
     messages = [message for _, message in handler.get_logs(JOB_ID)]
@@ -542,16 +573,16 @@ def test_relay_limits_package_buffer(mocker, monkeypatch):
         (None, "without a terminated runner result"),
     ],
 )
-def test_wait_recovers_conversion_result_or_reports_transport_failure(launcher, message, expected_error):
+async def test_wait_recovers_conversion_result_or_reports_transport_failure(launcher, message, expected_error):
     """No missing, truncated or malformed result can become a successful conversion."""
     launcher.batch.read_namespaced_job_status.return_value = make_job(succeeded=1)
     terminated = NS(message=message) if message is not None else None
     launcher.core.list_namespaced_pod.return_value = NS(items=[make_pod("Succeeded", terminated=terminated)])
     if expected_error:
         with pytest.raises(ProcessingJobError, match=expected_error):
-            launcher.wait(JOB_NAME, JOB_ID, conversion=True)
+            await launcher.wait(JOB_NAME, JOB_ID, conversion=True)
     else:
-        assert launcher.wait(JOB_NAME, JOB_ID, conversion=True) == message
+        assert await launcher.wait(JOB_NAME, JOB_ID, conversion=True) == message
 
 
 @pytest.mark.parametrize(
@@ -566,17 +597,17 @@ def test_wait_recovers_conversion_result_or_reports_transport_failure(launcher, 
         (ApiException(status=404), None, "was deleted"),
     ],
 )
-def test_wait_raises_an_explicit_error(launcher, job, pod, expected):
+async def test_wait_raises_an_explicit_error(launcher, job, pod, expected):
     """wait() explains the Job failures."""
     launcher.batch.read_namespaced_job_status.side_effect = [job]
     launcher.core.list_namespaced_pod.return_value = NS(items=[pod] if pod else [])
 
     with pytest.raises(ProcessingJobError, match=expected):
-        launcher.wait(JOB_NAME, JOB_ID)
+        await launcher.wait(JOB_NAME, JOB_ID)
 
 
 @pytest.mark.parametrize("image, status", [("image:tag", JobStatus.successful), (None, JobStatus.failed)])
-def test_manage_processing_job_runs_the_job_with_the_dask_cluster_image(mocker, image, status):
+async def test_manage_processing_job_runs_the_job_with_the_dask_cluster_image(mocker, image, status):
     """The Job uses the image of the Dask cluster workers."""
 
     @contextmanager
@@ -586,6 +617,7 @@ def test_manage_processing_job_runs_the_job_with_the_dask_cluster_image(mocker, 
 
     mocker.patch("rs_dpr_service.processors.generic_processor.start_span", side_effect=fake_span)
     launcher = mocker.patch("rs_dpr_service.processors.generic_processor.ProcessingJobLauncher").return_value
+    launcher.wait = mocker.AsyncMock(return_value="{}")
     launcher.submit.return_value = JOB_NAME
     processor = GenericProcessor(db_process_manager=mocker.Mock(), cluster_info=get_cluster_info())
     log_job_execution = mocker.patch.object(processor.job_logger, "log_job_execution")
@@ -595,7 +627,7 @@ def test_manage_processing_job_runs_the_job_with_the_dask_cluster_image(mocker, 
         return_value=NS(name="processing.abc", options={"image": image}),
     )
 
-    processor.manage_processing_job(DATA)
+    await processor.manage_processing_job(DATA)
 
     assert log_job_execution.call_args.args[0] == status
     if image:
@@ -607,7 +639,7 @@ def test_manage_processing_job_runs_the_job_with_the_dask_cluster_image(mocker, 
         launcher.submit.assert_not_called()
 
 
-def test_manage_processing_job_supplies_local_credentials(mocker, monkeypatch):
+async def test_manage_processing_job_supplies_local_credentials(mocker, monkeypatch):
     """Supply local credentials to the launcher."""
 
     @contextmanager
@@ -621,6 +653,7 @@ def test_manage_processing_job_supplies_local_credentials(mocker, monkeypatch):
     monkeypatch.setenv("DASK_GATEWAY_EOPF_MOCKUP_ADDRESS", "http://gateway")
     mocker.patch("rs_dpr_service.processors.generic_processor.start_span", side_effect=fake_span)
     launcher = mocker.patch("rs_dpr_service.processors.generic_processor.ProcessingJobLauncher").return_value
+    launcher.wait = mocker.AsyncMock(return_value="{}")
     processor = GenericProcessor(db_process_manager=mocker.Mock(), cluster_info=get_cluster_info())
     mocker.patch.object(processor.job_logger, "log_job_execution")
     mocker.patch.object(
@@ -628,7 +661,7 @@ def test_manage_processing_job_supplies_local_credentials(mocker, monkeypatch):
         "resolve_cluster",
         return_value=NS(name="local.cluster", options={"image": "image"}),
     )
-    processor.manage_processing_job(DATA)
+    await processor.manage_processing_job(DATA)
     assert launcher.submit.call_args.args[4] == {
         "LOCAL_DASK_USERNAME": "local-user",
         "LOCAL_DASK_PASSWORD": "local-password",  # nosec B105: test-only fake password
