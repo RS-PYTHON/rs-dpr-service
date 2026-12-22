@@ -54,3 +54,13 @@ resources:
       memory: "32Gi"
     limits:
       memory: "32Gi"
+  s3l1olci:
+    requests:
+      memory: "32Gi"
+    limits:
+      memory: "32Gi"
+  s3l2olci:
+    requests:
+      memory: "32Gi"
+    limits:
+      memory: "32Gi"
