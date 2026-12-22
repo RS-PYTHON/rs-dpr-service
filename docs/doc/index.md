@@ -98,7 +98,13 @@ flowchart LR
    the Job and owned by it, so that Kubernetes deletes it with the Job. The S3 credentials come from the existing
    Secret named by `DPR_PROCESSING_JOB_S3_SECRET`.
 4. rs-dpr-service polls the Job status every `DPR_PROCESSING_JOB_POLL_SECONDS` seconds (default 5) and relays the
-   Pod logs to the job logs. The stream includes Kubernetes Job creation and the first observed Pod phase,
+   Pod logs to the job logs. Each monitor is an asynchronous task: no polling thread is occupied between checks.
+   Kubernetes calls use a separate pool of eight threads, with connect/read timeouts of 5/30 seconds.
+   These threads limit simultaneous Kubernetes calls, not the number of active processings; queued calls do not
+   block HTTP request/response validation or database access. Dask tasktable retrieval, Gateway lookups and conversion
+   storage preflight use another pool, separate from both Kubernetes and the API. A slow tasktable request can still exceed the HTTP
+   deadline if Dask itself takes too long to respond.
+   The stream includes Kubernetes Job creation and the first observed Pod phase,
    followed by `Running` if observed; a short-lived Pod may already have finished at the first poll.
    `Running` is the Kubernetes Pod phase, not a readiness or processor-start guarantee. The runner's Python package
    list is grouped into one log entry when complete; other output is forwarded immediately. It reports an explicit
@@ -134,7 +140,9 @@ The service account of rs-dpr-service needs, in the Job namespace: `create` and 
 rs-dpr-service Helm chart always creates these permissions. The former `processingJob.enabled` switch has been removed.
 
 The per-run monitor is an in-process background task; restarting rs-dpr-service does not currently resume monitoring
-an existing Kubernetes Job. The shared template does not set a default start timeout or execution deadline, and
+an existing Kubernetes Job. On shutdown, local monitors are cancelled and queued blocking calls are discarded;
+this does not cancel the Kubernetes Jobs themselves. Pod log streams use their own threads, not the polling pool.
+The shared template does not set a default start timeout or execution deadline, and
 namespace quotas and node placement are deployment responsibilities. Cancellation uses background Job deletion;
 the endpoint currently logs Kubernetes deletion errors but still deletes the OGC job record, and a cancellation
 before Job creation can race with submission. When the Kubernetes pod log stream is interrupted (for example by an
