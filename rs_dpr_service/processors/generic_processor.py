@@ -37,12 +37,23 @@ from rs_dpr_service.processing_job import (
     ProcessingJobLauncher,
     build_runner_env,
 )
+from rs_dpr_service.utils.executors import run_blocking
 from rs_dpr_service.utils.init_opentelemetry import record_error, start_span
 from rs_dpr_service.utils.job_logger import JobLogger
 from rs_dpr_service.utils.logging import Logging
 from rs_dpr_service.utils.settings import LOCAL_MODE, env_bool
 
 logger = Logging.default(__name__)
+# Keep background monitors alive and track them for shutdown.
+processing_tasks: set[asyncio.Task] = set()
+
+
+async def stop_processing_tasks():
+    """Stop local monitors before closing the service's blocking I/O pools."""
+    tasks = [task for task in processing_tasks if task.get_loop() is asyncio.get_running_loop()]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class GenericProcessor(BaseProcessor):
@@ -70,8 +81,8 @@ class GenericProcessor(BaseProcessor):
         return self.__class__.__name__.lower().replace("processor", "")
 
     async def get_tasktable(self):
-        """Return the EOPF tasktable for a given module and class names"""
-        return await asyncio.to_thread(self._get_tasktable)
+        """Return the EOPF tasktable without holding a default-pool thread during Dask waits."""
+        return await run_blocking("dask", self._get_tasktable)
 
     def _get_tasktable(self):
         """Retrieve the tasktable without blocking the service event loop."""
@@ -125,15 +136,10 @@ class GenericProcessor(BaseProcessor):
             debug_data["jupyter_token"] = f"{data['jupyter_token'][:2]}***{data['jupyter_token'][-3:]}"
         logger.debug(f"Executing processor for {debug_data}")
 
-        self.job_logger.log_job_execution(JobStatus.running, 0, "Processor execution started")
-        # Start execution
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            # If the loop is running, schedule the async function
-            _ = asyncio.create_task(self.start_processor(data))
-        else:
-            # If the loop is not running, run it until complete
-            loop.run_until_complete(self.start_processor(data))
+        await asyncio.to_thread(self.job_logger.log_job_execution, JobStatus.running, 0, "Processor execution started")
+        task = asyncio.create_task(self.start_processor(data))
+        processing_tasks.add(task)
+        task.add_done_callback(processing_tasks.discard)
 
         return self.job_logger.get_execute_result()
 
@@ -154,27 +160,33 @@ class GenericProcessor(BaseProcessor):
             debug_data["jupyter_token"] = f"{data['jupyter_token'][:2]}***{data['jupyter_token'][-3:]}"
         logger.debug(f"Starting main loop for {debug_data}")
 
-        self.job_logger.log_job_execution(JobStatus.running, 0, "Submitting the processing Kubernetes Job")
+        await asyncio.to_thread(
+            self.job_logger.log_job_execution,
+            JobStatus.running,
+            0,
+            "Submitting the processing Kubernetes Job",
+        )
         try:
-            await asyncio.to_thread(self.manage_processing_job, data)
+            await self.manage_processing_job(data)
         except Exception:  # pylint: disable=broad-exception-caught
-            self.job_logger.log_job_execution(
+            await asyncio.to_thread(
+                self.job_logger.log_job_execution,
                 JobStatus.failed,
                 0,
-                f"Error from the processing Job monitoring thread: {traceback.format_exc()}",
+                f"Error from the processing Job monitoring: {traceback.format_exc()}",
                 log_exception=True,
             )
 
         return self.job_logger.get_execute_result()
 
-    def manage_processing_job(self, data: dict):
+    async def manage_processing_job(self, data: dict):
         """Run the processing in a Kubernetes Job and wait for its end."""
         job_id = self.job_logger.job_id
         processor_name = self.get_processor_name()
         with start_span(__name__, f"dpr_processing_job_{processor_name}") as span:
             try:
                 # Fills cluster_info.cluster_instance if only the label is given
-                report = self.cluster_handler.resolve_cluster()
+                report = await run_blocking("dask", self.cluster_handler.resolve_cluster)
 
                 # Run the driver with the image of the Dask workers, so they have the same package versions
                 image = (report.options or {}).get("image")
@@ -193,7 +205,7 @@ class GenericProcessor(BaseProcessor):
                     dask_gateway_address=self.cluster_handler.dask_gateway_address,
                     trace_carrier=carrier,
                 )
-                launcher = ProcessingJobLauncher()
+                launcher = await run_blocking("kubernetes", ProcessingJobLauncher)
                 credentials = {}
                 if processor_name != "conversion":
                     credentials = (
@@ -204,28 +216,31 @@ class GenericProcessor(BaseProcessor):
                         if LOCAL_MODE
                         else {"JUPYTERHUB_API_TOKEN": self.cluster_handler.cluster_info.jupyter_token}
                     )
-                name = launcher.submit(
+                name = await run_blocking(
+                    "kubernetes",
+                    launcher.submit,
                     job_id,
                     processor_name,
                     image,
                     env,
                     credentials,
                 )
-                self.job_logger.log_job_execution(
+                await asyncio.to_thread(
+                    self.job_logger.log_job_execution,
                     JobStatus.running,
                     50,
                     f"Kubernetes Job {name!r} created; waiting for pod",
                 )
-                result = launcher.wait(name, job_id, conversion=processor_name == "conversion")
+                result = await launcher.wait(name, job_id, conversion=processor_name == "conversion")
 
             except ProcessingJobError as e:
-                self._handle_error(span, e, str(e))
+                await asyncio.to_thread(self._handle_error, span, e, str(e))
                 return
             except Exception as e:  # pylint: disable=broad-exception-caught
-                self._handle_error(span, e, f"Processing Job failed: {traceback.format_exc()}")
+                await asyncio.to_thread(self._handle_error, span, e, f"Processing Job failed: {traceback.format_exc()}")
                 return
 
-        self.job_logger.log_job_execution(JobStatus.successful, 100, result)
+        await asyncio.to_thread(self.job_logger.log_job_execution, JobStatus.successful, 100, result)
 
     def _handle_error(self, span: Span, e: Exception, error_msg: str):
         record_error(span, e)

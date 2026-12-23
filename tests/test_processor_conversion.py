@@ -77,7 +77,7 @@ def test_execute_runs_conversion_in_cpm_job(mocker, monkeypatch, local_mode, zar
             "warning": "S1 ARD compatibility",
         },
     )
-    launcher.wait.return_value = result
+    launcher.wait = mocker.AsyncMock(return_value=result)
     task = mocker.spy(asyncio, "create_task")
 
     async def execute():
@@ -165,7 +165,7 @@ def test_execute_rejects_invalid_zarr_format(mocker, zarr_format):
 
 
 @pytest.mark.parametrize("failure_point", ["submit", "wait"])
-def test_conversion_reports_job_failures(mocker, failure_point):
+async def test_conversion_reports_job_failures(mocker, failure_point):
     """Use Kubernetes lifecycle errors instead of Dask worker diagnostics."""
     processor = _build_processor(mocker)
     mocker.patch.object(
@@ -174,9 +174,10 @@ def test_conversion_reports_job_failures(mocker, failure_point):
         return_value=SimpleNamespace(name="cpm-cluster", options={"image": "cpm3:test"}),
     )
     launcher = mocker.patch("rs_dpr_service.processors.generic_processor.ProcessingJobLauncher").return_value
+    launcher.wait = mocker.AsyncMock()
     getattr(launcher, failure_point).side_effect = ProcessingJobError("conversion pod ran out of memory")
 
-    processor.manage_processing_job(_valid_conversion_payload())
+    await processor.manage_processing_job(_valid_conversion_payload())
 
     assert processor.job_logger.status == JobStatus.failed
     assert "conversion pod ran out of memory" in processor.job_logger.message

@@ -20,6 +20,7 @@ Dask cluster of the processor. rs-dpr-service creates the Job, follows its statu
 and deletes it on cancellation. Conversions instead run conversion_runner with a local threaded scheduler.
 """
 
+import asyncio
 import copy
 import json
 import logging
@@ -37,6 +38,7 @@ from kubernetes import client, config, watch
 from kubernetes.client.exceptions import ApiException
 
 from rs_dpr_service.dask.call_dask import ClusterInfo
+from rs_dpr_service.utils.executors import run_blocking
 from rs_dpr_service.utils.logging import Logging
 from rs_dpr_service.utils.settings import LOCAL_MODE
 
@@ -61,6 +63,7 @@ MAX_PACKAGE_LOG_BYTES = 1024 * 1024
 LOG_RECONNECT_DELAYS = (1, 2, 5, 10, 30)
 # Seconds of logs requested again on reconnection, on top of the disconnection time.
 LOG_RESUME_MARGIN = 5
+KUBERNETES_REQUEST_TIMEOUT = (5, 30)
 LOG_TIMESTAMP = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z")
 
 
@@ -408,20 +411,29 @@ class ProcessingJobLauncher:
         }
         logger.info(f"[JOB:{job_id}] Creating Kubernetes Job {name!r} in namespace {namespace!r}")
         # Create the secret first, else the pod could start without it
-        self.core.create_namespaced_secret(namespace, secret)
+        self.core.create_namespaced_secret(namespace, secret, _request_timeout=KUBERNETES_REQUEST_TIMEOUT)
         try:
-            job = self.batch.create_namespaced_job(namespace, manifest)
+            job = self.batch.create_namespaced_job(namespace, manifest, _request_timeout=KUBERNETES_REQUEST_TIMEOUT)
             owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name, "uid": job.metadata.uid}
-            self.core.patch_namespaced_secret(name, namespace, {"metadata": {"ownerReferences": [owner]}})
+            self.core.patch_namespaced_secret(
+                name,
+                namespace,
+                {"metadata": {"ownerReferences": [owner]}},
+                _request_timeout=KUBERNETES_REQUEST_TIMEOUT,
+            )
         except Exception:
             self._delete(name, ignore_errors=True)
             raise
         logger.info(f"[JOB:{job_id}] Kubernetes Job {name!r} created with image {image!r}")
         return name
 
-    def wait(self, name: str, job_id: str, *, conversion: bool = False) -> str:
+    async def wait(self, name: str, job_id: str, *, conversion: bool = False) -> str:
         """
         Wait for the end of the Job and relay the logs of its pod.
+
+        Each status snapshot uses a Kubernetes pool thread only during the API calls. The
+        asynchronous polling delay releases the event loop so other monitors and HTTP requests
+        can run; pod logs are followed separately by a dedicated log thread.
 
         Raises:
             ProcessingJobError: the Job failed, was deleted, or its pod cannot start.
@@ -432,8 +444,7 @@ class ProcessingJobLauncher:
         running_pod = None
         try:
             while True:
-                job = self._read_job_status(name)
-                pod = self._get_pod(name)
+                job, pod = await run_blocking("kubernetes", self._poll, name)
 
                 if pod and pod.metadata.name != observed_pod:
                     observed_pod = pod.metadata.name
@@ -448,13 +459,27 @@ class ProcessingJobLauncher:
                 if job.status.succeeded:
                     return self._conversion_result(pod) if conversion else str({})
                 self._check_job_failed(name, job, pod)
-                self._check_pod_can_start(name, pod)
-                time.sleep(self.settings.poll_seconds)
+                if pod and pod.status.phase == "Pending":
+                    await run_blocking("kubernetes", self._check_pod_can_start, name, pod)
+                # Do not keep a polling thread occupied between status checks.
+                await asyncio.sleep(self.settings.poll_seconds)
         finally:
-            # Let the last log lines arrive before the job status changes
-            if log_thread:
-                log_thread.join(timeout=30)
-            stop_logs.set()
+            # Give the relay time to finish without blocking the event loop; skip the wait on cancellation.
+            try:
+                task = asyncio.current_task()
+                if log_thread and task and not task.cancelling():
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + 30
+                    while log_thread.is_alive() and loop.time() < deadline:
+                        await asyncio.sleep(0.05)
+            finally:
+                stop_logs.set()
+
+    def _poll(self, name: str) -> tuple[Any, Any]:
+        """Read one status snapshot without holding a thread between polls."""
+        job = self._read_job_status(name)
+        pod = self._get_pod(name)
+        return job, pod
 
     @staticmethod
     def _conversion_result(pod: Any) -> str:
@@ -476,7 +501,11 @@ class ProcessingJobLauncher:
     def _read_job_status(self, name: str) -> Any:
         """Read the Job status and explain deletion."""
         try:
-            return self.batch.read_namespaced_job_status(name, self.settings.namespace)
+            return self.batch.read_namespaced_job_status(
+                name,
+                self.settings.namespace,
+                _request_timeout=KUBERNETES_REQUEST_TIMEOUT,
+            )
         except ApiException as error:
             if error.status == 404:
                 raise ProcessingJobError(f"Kubernetes Job {name!r} was deleted") from error
@@ -509,8 +538,13 @@ class ProcessingJobLauncher:
         namespace = self.settings.namespace
         found = False
         for delete in (
-            lambda: self.batch.delete_namespaced_job(name, namespace, propagation_policy="Background"),
-            lambda: self.core.delete_namespaced_secret(name, namespace),
+            lambda: self.batch.delete_namespaced_job(
+                name,
+                namespace,
+                propagation_policy="Background",
+                _request_timeout=KUBERNETES_REQUEST_TIMEOUT,
+            ),
+            lambda: self.core.delete_namespaced_secret(name, namespace, _request_timeout=KUBERNETES_REQUEST_TIMEOUT),
         ):
             try:
                 delete()
@@ -524,6 +558,7 @@ class ProcessingJobLauncher:
         pods = self.core.list_namespaced_pod(
             self.settings.namespace,
             label_selector=f"batch.kubernetes.io/job-name={name}",
+            _request_timeout=KUBERNETES_REQUEST_TIMEOUT,
         ).items
         # backoffLimit is 0, but a pod can be replaced if its node disappears: follow the newest one
         return max(pods, key=lambda pod: pod.metadata.creation_timestamp, default=None)
@@ -570,6 +605,7 @@ class ProcessingJobLauncher:
             follow=True,
             timestamps=True,
             since_seconds=cursor.since_seconds(),
+            _request_timeout=KUBERNETES_REQUEST_TIMEOUT,
         ):
             line = cursor.read(raw_line)
             if line is not None:
