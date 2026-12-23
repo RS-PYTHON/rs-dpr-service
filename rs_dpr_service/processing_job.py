@@ -431,6 +431,10 @@ class ProcessingJobLauncher:
         """
         Wait for the end of the Job and relay the logs of its pod.
 
+        Each status snapshot uses a Kubernetes pool thread only during the API calls. The
+        asynchronous polling delay releases the event loop so other monitors and HTTP requests
+        can run; pod logs are followed separately by a dedicated log thread.
+
         Raises:
             ProcessingJobError: the Job failed, was deleted, or its pod cannot start.
         """
@@ -457,9 +461,10 @@ class ProcessingJobLauncher:
                 self._check_job_failed(name, job, pod)
                 if pod and pod.status.phase == "Pending":
                     await run_blocking("kubernetes", self._check_pod_can_start, name, pod)
+                # Do not keep a polling thread occupied between status checks.
                 await asyncio.sleep(self.settings.poll_seconds)
         finally:
-            # Let the last log lines arrive before the job status changes
+            # Give the relay time to finish without blocking the event loop; skip the wait on cancellation.
             try:
                 task = asyncio.current_task()
                 if log_thread and task and not task.cancelling():

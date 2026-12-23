@@ -44,6 +44,7 @@ from rs_dpr_service.utils.logging import Logging
 from rs_dpr_service.utils.settings import LOCAL_MODE, env_bool
 
 logger = Logging.default(__name__)
+# Keep background monitors alive and track them for shutdown.
 processing_tasks: set[asyncio.Task] = set()
 
 
@@ -80,7 +81,7 @@ class GenericProcessor(BaseProcessor):
         return self.__class__.__name__.lower().replace("processor", "")
 
     async def get_tasktable(self):
-        """Return the EOPF tasktable for a given module and class names"""
+        """Return the EOPF tasktable without holding a default-pool thread during Dask waits."""
         return await run_blocking("dask", self._get_tasktable)
 
     def _get_tasktable(self):

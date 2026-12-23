@@ -91,25 +91,67 @@ flowchart LR
 2. It builds the Job from the `template` of `config/processing_job.yaml` (or of the file given by
    `DPR_PROCESSING_JOB_CONFIG`). The request values are set in the parsed manifest, never substituted in the YAML
    text. The runner container's template defaults are requests of `500m` CPU / `16Gi` memory and limits of
-   `1` CPU / `16Gi` memory. The default configuration overrides S1L0's memory request and limit to `32Gi`;
-   other processors and conversions use the template unless explicitly overridden. In Helm, a nonempty
-   `processingJob.config` replaces the entire file, including its per-processor overrides.
+   `1` CPU / `16Gi` memory. The default configuration overrides the memory request and limit to `32Gi`
+   for S1L0, S3L1OLCI and S3L2OLCI; other processors and conversions use the template unless explicitly overridden.
+   In Helm, a nonempty `processingJob.config` replaces the entire file, including its per-processor overrides.
 3. The JupyterHub token of the request, or the local Gateway's basic-auth credentials, goes in a Secret created for
    the Job and owned by it, so that Kubernetes deletes it with the Job. The S3 credentials come from the existing
    Secret named by `DPR_PROCESSING_JOB_S3_SECRET`.
-4. rs-dpr-service polls the Job status every `DPR_PROCESSING_JOB_POLL_SECONDS` seconds (default 5) and relays the
-   Pod logs to the job logs. Each monitor is an asynchronous task: no polling thread is occupied between checks.
-   Kubernetes calls use a separate pool of eight threads, with connect/read timeouts of 5/30 seconds.
-   These threads limit simultaneous Kubernetes calls, not the number of active processings; queued calls do not
-   block HTTP request/response validation or database access. Dask tasktable retrieval, Gateway lookups and conversion
-   storage preflight use another pool, separate from both Kubernetes and the API. A slow tasktable request can still exceed the HTTP
-   deadline if Dask itself takes too long to respond.
-   The stream includes Kubernetes Job creation and the first observed Pod phase,
-   followed by `Running` if observed; a short-lived Pod may already have finished at the first poll.
+4. rs-dpr-service polls the Job status after a delay of `DPR_PROCESSING_JOB_POLL_SECONDS` seconds (default 5)
+   between checks and relays the Pod logs to the job logs; see [Asynchronous Job monitoring](#asynchronous-job-monitoring).
+   The stream includes Kubernetes Job creation and the first observed Pod phase, followed by `Running` if observed;
+   a short-lived Pod may already have finished at the first poll.
    `Running` is the Kubernetes Pod phase, not a readiness or processor-start guarantee. The runner's Python package
    list is grouped into one log entry when complete; other output is forwarded immediately. It reports an explicit
    error for an OOM-killed driver or an image pull error.
 5. The cancellation (`DELETE /dpr/jobs/{job_id}`) deletes the Job: the runner receives SIGTERM and stops EOPF.
+
+#### Asynchronous Job monitoring
+
+The API uses an asyncio event loop to run many tasks cooperatively. An `async` function does not become
+non-blocking automatically: a synchronous network call, `time.sleep()` or a blocking thread join inside it
+still blocks the event loop. At an `await`, the current task can suspend and let the loop run other tasks.
+For synchronous I/O, a **thread pool** runs calls on reusable worker threads, while the awaiting task yields
+to the event loop.
+
+Previously, each processing's entire Kubernetes Job monitor, including its sleep between polls, occupied a
+thread in the default asyncio pool for the whole processing. The same pool also handled short API operations
+such as OpenAPI validation. With enough concurrent processings to occupy all its threads, an HTTP request could
+wait in the pool queue until the proxy returned **504**, even though the processing might later be launched.
+
+The current implementation uses one background asyncio task per processing:
+
+1. The monitor submits the synchronous Kubernetes status and Pod lookup to the **Kubernetes pool**, using
+   `await run_blocking("kubernetes", ...)`. The thread is occupied only until that call returns; the event
+   loop remains free.
+2. The monitor checks the result, then uses `await asyncio.sleep(poll_seconds)`. Unlike `time.sleep()`, this
+   suspends the task without blocking the event loop or holding a polling thread. Other monitors and HTTP
+   requests can run before the next check.
+3. When the Job finishes, the monitor records its result in PostgreSQL. Pod logs are followed separately by
+   a dedicated log thread per monitored Job once a suitable Pod is observed; these threads do not belong to
+   the polling pool.
+
+Each service process lazily creates two dedicated pools of **up to eight threads each**:
+
+| Pool | Work |
+|---|---|
+| Kubernetes | Job submission, status/Pod checks and deletion. |
+| Dask | Tasktable retrieval, Gateway cluster lookup and conversion storage preflight. |
+
+`run_blocking` submits a synchronous callable to the selected pool, copies the current tracing context and
+returns its result or propagates its exception to the awaiting task. More than eight simultaneous calls to one
+pool queue until a thread is free; **eight is not a limit on the number of processings monitored**. The executor
+does not impose a queue-size bound. Kubernetes requests use 5-second connect and 30-second read timeouts;
+`run_blocking` itself does not impose a timeout, and cancelling an await cannot stop a call already running
+in a thread. The API's default pool remains separate and is used by operations such as OpenAPI validation and
+PostgreSQL calls.
+
+This isolation prevents long-lived monitors or Dask waits from occupying the default pool, but does not guarantee
+a response deadline: a slow Dask tasktable, Kubernetes API, database or saturated pool can still delay its own
+requests. The polling interval is the delay *after* a check, so call duration and queueing add to the time
+between checks. These pools do not increase the CPU or memory available to processor Jobs or Dask workers.
+
+#### Processing Job configuration
 
 | Environment variable | Default | Description |
 |---|---|---|
@@ -118,8 +160,10 @@ flowchart LR
 | `DPR_PROCESSING_JOB_CONFIG` | `config/processing_job.yaml` | Job template and optional per-processor resource overrides. |
 | `DPR_PROCESSING_JOB_POLL_SECONDS` | `5` | Job status polling period. |
 
-Change `template.spec.template.spec.containers[name=eopf-runner].resources` for shared defaults. The optional
-top-level `resources` mapping uses the normalized processor name, e.g. `s1l0` or `conversion`:
+Change `template.spec.template.spec.containers[name=eopf-runner].resources` for shared defaults. Kubernetes
+uses the request to schedule the driver Pod and enforces the limit at runtime. The optional top-level
+`resources` mapping overrides those values for one normalized processor name: lowercase class name without
+`Processor`, for example `s1l0`, `s3l1olci`, `s3l2olci` or `conversion`. For example:
 
 ```yaml
 resources:
@@ -130,7 +174,10 @@ resources:
       memory: "32Gi"
 ```
 
-Only specified request/limit quantities replace template values, so the template CPU settings are preserved.
+Only specified request/limit quantities replace template values, so the example preserves the template CPU
+settings. Processors without an override retain the template defaults. These settings apply to each **driver
+Pod**, not to the separate Dask scheduler or workers. Concurrent Jobs each need their own requested resources;
+a Job can remain Pending if no eligible node has enough allocatable capacity.
 The local mode supplies a separate 4Gi template with no per-processor override. A custom Helm configuration
 must include its own `template` and `resources` mapping: it does not merge with the file in the service image.
 Ensure the target node has sufficient allocatable memory before requesting 32Gi.
@@ -145,8 +192,9 @@ this does not cancel the Kubernetes Jobs themselves. Pod log streams use their o
 The shared template does not set a default start timeout or execution deadline, and
 namespace quotas and node placement are deployment responsibilities. Cancellation uses background Job deletion;
 the endpoint currently logs Kubernetes deletion errors but still deletes the OGC job record, and a cancellation
-before Job creation can race with submission. When the Kubernetes pod log stream is interrupted (for example by an
-API server or proxy idle timeout during a long silent processing step), the service reconnects with a backoff and
+before Job creation can race with submission. The 30-second Kubernetes read timeout also applies to the followed
+Pod log stream: a processing that emits no logs for 30 seconds can therefore trigger a `Read timed out` warning,
+even while it is running normally. When the stream is interrupted, the service reconnects with a backoff and
 uses timestamp-based, best-effort resumption. Log rotation and timestamp-boundary cases can lose output;
 a normal stream end or HTTP 400/404 stops the relay. Job submission is not an idempotent retry protocol:
 on a create or owner-patch error the service
