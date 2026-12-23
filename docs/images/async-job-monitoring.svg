@@ -1,0 +1,152 @@
+<!--
+Copyright 2023-2026 Airbus, CS Group
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1120" viewBox="0 0 1200 1120" role="img" aria-labelledby="title description">
+  <title id="title">Asynchronous Job monitoring: before and after</title>
+  <desc id="description">Before: eight long-running Job monitors occupy the shared default thread pool, leaving additional monitors and HTTP validation waiting, potentially causing a 504. After: asynchronous monitors release threads between polls; Kubernetes and Dask calls use separate pools, leaving the default pool available for API work.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#466077"/>
+    </marker>
+    <style>
+      .title { font: 700 31px sans-serif; fill: #152c40; }
+      .subtitle { font: 18px sans-serif; fill: #526779; }
+      .section { font: 700 25px sans-serif; fill: #152c40; }
+      .heading { font: 700 19px sans-serif; fill: #20394c; }
+      .body { font: 16px sans-serif; fill: #40596c; }
+      .small { font: 14px sans-serif; fill: #526779; }
+      .badge { font: 700 15px sans-serif; fill: #23465d; text-anchor: middle; }
+      .thread { font: 700 14px sans-serif; fill: #8d3434; text-anchor: middle; }
+      .kthread { font: 700 14px sans-serif; fill: #126858; text-anchor: middle; }
+      .alert { font: 700 17px sans-serif; fill: #9c3333; }
+      .good { font: 700 17px sans-serif; fill: #126858; }
+      .connector { fill: none; stroke: #466077; stroke-width: 2.5; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect width="1200" height="1120" fill="#f3f6f8"/>
+  <text class="title" x="48" y="52">Job monitoring: before and after</text>
+  <text class="subtitle" x="48" y="82">Illustrative example: 10 processings and an 8-thread default pool</text>
+
+  <rect x="38" y="110" width="1124" height="407" rx="18" fill="#fff" stroke="#e5c4c0" stroke-width="2"/>
+  <rect x="58" y="130" width="83" height="32" rx="16" fill="#f9e3e1"/>
+  <text x="99" y="152" text-anchor="middle" class="alert">BEFORE</text>
+  <text class="section" x="158" y="154">Long-lived monitors exhaust the shared pool</text>
+
+  <rect x="65" y="190" width="264" height="230" rx="12" fill="#f4f7fa" stroke="#c6d4df"/>
+  <text class="heading" x="85" y="219">10 Job monitors</text>
+  <text class="small" x="85" y="243">Each monitor needs a thread</text>
+  <text class="small" x="85" y="263">for the entire Job.</text>
+  <g fill="#e1eaf1" stroke="#c0d0dc">
+    <rect x="85" y="282" width="37" height="32" rx="6"/><rect x="131" y="282" width="37" height="32" rx="6"/>
+    <rect x="177" y="282" width="37" height="32" rx="6"/><rect x="223" y="282" width="37" height="32" rx="6"/>
+    <rect x="269" y="282" width="37" height="32" rx="6"/>
+    <rect x="85" y="323" width="37" height="32" rx="6"/><rect x="131" y="323" width="37" height="32" rx="6"/>
+    <rect x="177" y="323" width="37" height="32" rx="6"/><rect x="223" y="323" width="37" height="32" rx="6"/>
+    <rect x="269" y="323" width="37" height="32" rx="6"/>
+  </g>
+  <g class="badge">
+    <text x="103" y="303">1</text><text x="149" y="303">2</text><text x="195" y="303">3</text>
+    <text x="241" y="303">4</text><text x="287" y="303">5</text><text x="103" y="344">6</text>
+    <text x="149" y="344">7</text><text x="195" y="344">8</text><text x="241" y="344">9</text><text x="287" y="344">10</text>
+  </g>
+  <text class="small" x="85" y="389">8 occupy threads; others wait.</text>
+  <path class="connector" d="M330 305 H373"/>
+
+  <rect x="380" y="190" width="391" height="230" rx="12" fill="#fff5f4" stroke="#e9b9b3"/>
+  <text class="heading" x="400" y="219">Default pool: 8 threads</text>
+  <text class="small" x="400" y="243">Each monitor holds a thread, even while sleeping.</text>
+  <g fill="#f6ceca" stroke="#e7a9a2">
+    <rect x="400" y="269" width="76" height="36" rx="7"/><rect x="489" y="269" width="76" height="36" rx="7"/>
+    <rect x="578" y="269" width="76" height="36" rx="7"/><rect x="667" y="269" width="76" height="36" rx="7"/>
+    <rect x="400" y="317" width="76" height="36" rx="7"/><rect x="489" y="317" width="76" height="36" rx="7"/>
+    <rect x="578" y="317" width="76" height="36" rx="7"/><rect x="667" y="317" width="76" height="36" rx="7"/>
+  </g>
+  <g class="thread">
+    <text x="438" y="292">Job 1</text><text x="527" y="292">Job 2</text><text x="616" y="292">Job 3</text>
+    <text x="705" y="292">Job 4</text><text x="438" y="340">Job 5</text><text x="527" y="340">Job 6</text>
+    <text x="616" y="340">Job 7</text><text x="705" y="340">Job 8</text>
+  </g>
+  <text class="alert" x="400" y="390">No thread free for API validation</text>
+
+  <rect x="824" y="190" width="310" height="230" rx="12" fill="#fff5f4" stroke="#e9b9b3"/>
+  <text class="heading" x="844" y="219">HTTP request</text>
+  <text class="body" x="844" y="251">OpenAPI validation needs</text>
+  <text class="body" x="844" y="274">the same default pool.</text>
+  <path class="connector" d="M824 306 H780"/>
+  <text class="alert" x="844" y="329">Queued behind monitors</text>
+  <text class="body" x="844" y="355">Proxy deadline expires:</text>
+  <text class="alert" x="844" y="381">possible HTTP 504</text>
+  <text class="small" x="66" y="461">A timed-out launch may still execute later; a 504 does not prove that no Job was created.</text>
+
+  <rect x="38" y="540" width="1124" height="529" rx="18" fill="#fff" stroke="#a9d8c9" stroke-width="2"/>
+  <rect x="58" y="560" width="83" height="32" rx="16" fill="#d9f2e9"/>
+  <text x="99" y="582" text-anchor="middle" class="good">AFTER</text>
+  <text class="section" x="158" y="584">Async monitors share short-lived pool calls</text>
+
+  <rect x="65" y="620" width="285" height="279" rx="12" fill="#edf6fb" stroke="#b8d3e2"/>
+  <text class="heading" x="85" y="649">10 asyncio tasks</text>
+  <text class="small" x="85" y="673">One monitor per processing</text>
+  <g fill="#d6eaf5" stroke="#b7d4e4">
+    <rect x="85" y="692" width="40" height="32" rx="6"/><rect x="133" y="692" width="40" height="32" rx="6"/>
+    <rect x="181" y="692" width="40" height="32" rx="6"/><rect x="229" y="692" width="40" height="32" rx="6"/>
+    <rect x="277" y="692" width="40" height="32" rx="6"/>
+    <rect x="85" y="732" width="40" height="32" rx="6"/><rect x="133" y="732" width="40" height="32" rx="6"/>
+    <rect x="181" y="732" width="40" height="32" rx="6"/><rect x="229" y="732" width="40" height="32" rx="6"/>
+    <rect x="277" y="732" width="40" height="32" rx="6"/>
+  </g>
+  <g class="badge">
+    <text x="105" y="713">1</text><text x="153" y="713">2</text><text x="201" y="713">3</text>
+    <text x="249" y="713">4</text><text x="297" y="713">5</text><text x="105" y="753">6</text>
+    <text x="153" y="753">7</text><text x="201" y="753">8</text><text x="249" y="753">9</text><text x="297" y="753">10</text>
+  </g>
+  <rect x="85" y="788" width="244" height="83" rx="8" fill="#fff" stroke="#c3dce8"/>
+  <text class="heading" x="99" y="815">await asyncio.sleep</text>
+  <text class="small" x="99" y="838">Waiting between checks uses</text>
+  <text class="small" x="99" y="857">no polling thread.</text>
+  <path class="connector" d="M351 701 H408"/>
+  <text class="small" x="356" y="685">poll</text>
+
+  <rect x="415" y="620" width="340" height="279" rx="12" fill="#effaf6" stroke="#a7d6c6"/>
+  <text class="heading" x="435" y="649">Kubernetes pool</text>
+  <text class="small" x="435" y="673">Up to 8 simultaneous calls</text>
+  <g fill="#c8eadf" stroke="#99d3be">
+    <rect x="435" y="695" width="62" height="34" rx="7"/><rect x="508" y="695" width="62" height="34" rx="7"/>
+    <rect x="581" y="695" width="62" height="34" rx="7"/><rect x="654" y="695" width="62" height="34" rx="7"/>
+    <rect x="435" y="740" width="62" height="34" rx="7"/><rect x="508" y="740" width="62" height="34" rx="7"/>
+    <rect x="581" y="740" width="62" height="34" rx="7"/><rect x="654" y="740" width="62" height="34" rx="7"/>
+  </g>
+  <g class="kthread">
+    <text x="466" y="717">T1</text><text x="539" y="717">T2</text><text x="612" y="717">T3</text><text x="685" y="717">T4</text>
+    <text x="466" y="762">T5</text><text x="539" y="762">T6</text><text x="612" y="762">T7</text><text x="685" y="762">T8</text>
+  </g>
+  <text class="body" x="435" y="812">Thread released after each call.</text>
+  <text class="small" x="435" y="840">Extra calls queue; monitors sleep</text>
+  <text class="small" x="435" y="860">without occupying a thread.</text>
+
+  <rect x="810" y="620" width="323" height="125" rx="12" fill="#f2f7ff" stroke="#b8cce8"/>
+  <text class="heading" x="830" y="649">Default API pool</text>
+  <text class="body" x="830" y="678">HTTP validation + database</text>
+  <text class="good" x="830" y="710">Not held by Job monitors</text>
+  <rect x="810" y="774" width="323" height="125" rx="12" fill="#f8f4ff" stroke="#d4c6e8"/>
+  <text class="heading" x="830" y="803">Separate Dask pool</text>
+  <text class="body" x="830" y="832">Tasktables, Gateway, preflight</text>
+  <text class="small" x="830" y="861">Up to 8 simultaneous calls</text>
+
+  <rect x="65" y="934" width="1068" height="105" rx="10" fill="#f4f7fa"/>
+  <text class="body" x="85" y="965">Pool isolation prevents long-lived monitors from starving HTTP validation.</text>
+  <text class="small" x="85" y="991">Slow dependencies, queues or limited Dask/Job resources can still delay requests or processing.</text>
+  <text class="small" x="85" y="1015">Pod log streams use separate threads; they are not shown in this simplified diagram.</text>
+</svg>

@@ -108,6 +108,8 @@ flowchart LR
 
 #### Asynchronous Job monitoring
 
+![Before and after asynchronous Job monitoring, showing thread pool starvation and isolated pools](../images/async-job-monitoring.svg)
+
 The API uses an asyncio event loop to run many tasks cooperatively. An `async` function does not become
 non-blocking automatically: a synchronous network call, `time.sleep()` or a blocking thread join inside it
 still blocks the event loop. At an `await`, the current task can suspend and let the loop run other tasks.
